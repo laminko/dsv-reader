@@ -48,11 +48,13 @@ pub struct Settings {
     pub theme: Theme,
     /// Every second row of the grid on a tint.
     pub zebra: bool,
+    /// The Record viewer was open when last turned on or off: it opens at launch.
+    pub viewer: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font: None, size: 13.0, pane_bottom: false, pane_size: 360.0, pane_height: 280.0, split: 0.5, theme: Theme::System, zebra: true }
+        Settings { font: None, size: 13.0, pane_bottom: false, pane_size: 360.0, pane_height: 280.0, split: 0.5, theme: Theme::System, zebra: true, viewer: false }
     }
 }
 
@@ -62,7 +64,7 @@ impl Settings {
     }
 
     /// `font=PATH`, `size=N`, `pane=right|bottom`, `pane_size=N`, `pane_height=N`, `split=0.15–0.85`,
-    /// `theme=system|light|dark`, and `zebra=on|off` lines.
+    /// `theme=system|light|dark`, `zebra=on|off`, and `viewer=on|off` lines.
     /// A line it cannot read keeps the default.
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
@@ -77,6 +79,7 @@ impl Settings {
                 }
                 Some(("pane", p)) => s.pane_bottom = p.trim() == "bottom",
                 Some(("zebra", z)) => s.zebra = z.trim() != "off",
+                Some(("viewer", v)) => s.viewer = v.trim() == "on",
                 Some(("theme", t)) => {
                     s.theme = match t.trim() {
                         "light" => Theme::Light,
@@ -115,7 +118,8 @@ impl Settings {
         let pane = if self.pane_bottom { "bottom" } else { "right" };
         let theme = self.theme.name().to_lowercase();
         let zebra = if self.zebra { "on" } else { "off" };
-        format!("font={font}\nsize={}\npane={pane}\npane_size={}\npane_height={}\nsplit={}\ntheme={theme}\nzebra={zebra}\n", self.size, self.pane_size, self.pane_height, self.split)
+        let viewer = if self.viewer { "on" } else { "off" };
+        format!("font={font}\nsize={}\npane={pane}\npane_size={}\npane_height={}\nsplit={}\ntheme={theme}\nzebra={zebra}\nviewer={viewer}\n", self.size, self.pane_size, self.pane_height, self.split)
     }
 
     pub fn load() -> Settings {
@@ -277,7 +281,17 @@ mod tests {
 
     #[test]
     fn settings_round_trip_and_bad_lines() {
-        let s = Settings { font: Some("/System/Library/Fonts/Menlo.ttc".into()), size: 15.5, pane_bottom: true, pane_size: 280.0, pane_height: 333.0, split: 0.3, theme: Theme::Dark, zebra: false };
+        let s = Settings {
+            font: Some("/System/Library/Fonts/Menlo.ttc".into()),
+            size: 15.5,
+            pane_bottom: true,
+            pane_size: 280.0,
+            pane_height: 333.0,
+            split: 0.3,
+            theme: Theme::Dark,
+            zebra: false,
+            viewer: true,
+        };
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::parse("size=big\nfont=\nx"), Settings::default());
@@ -285,6 +299,7 @@ mod tests {
         assert_eq!(Settings::parse("theme=light").theme, Theme::Light);
         assert_eq!(Settings::parse("theme=purple").theme, Theme::System);
         assert_eq!([Settings::parse("zebra=off").zebra, Settings::parse("zebra=on").zebra, Settings::parse("zebra=x").zebra], [false, true, true]);
+        assert_eq!([Settings::parse("viewer=off").viewer, Settings::parse("viewer=on").viewer, Settings::parse("viewer=x").viewer], [false, true, false]);
         assert_eq!([Settings::parse("split=2").split, Settings::parse("split=0").split, Settings::parse("split=x").split], [0.85, 0.15, 0.5]);
     }
 

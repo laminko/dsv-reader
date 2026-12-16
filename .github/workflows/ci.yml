@@ -1,5 +1,5 @@
 # Format, lints, and tests on each push and pull request; then a build check with the oldest
-# Rust that Cargo.toml names. macOS only: the app is a macOS app.
+# Rust that Cargo.toml names. The app is a macOS app; the library alone is checked on Linux too.
 name: CI
 
 on:
@@ -29,3 +29,16 @@ jobs:
         run: |
           rustup toolchain install 1.95 --profile minimal
           cargo +1.95 check --all-targets --locked
+
+  # The library on Linux: the GUI crates are macOS only (Cargo.toml), so it must build without them.
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust stable with rustfmt and clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --lib --examples --locked -- -D warnings
+      - run: cargo test --lib --locked

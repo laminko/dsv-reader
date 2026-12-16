@@ -1,6 +1,6 @@
 [package]
 name = "dsv-reader"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 # The oldest Rust that builds it (checked: 1.95 builds, 1.94 does not; gpui-pre needs it).
 rust-version = "1.95"
@@ -15,9 +15,21 @@ publish = false
 
 [dependencies]
 encoding_rs = "0.8.42"
-gpui-kit = "=0.7.1"
-# No Xcode on this Mac: compile the Metal shaders at launch, not with `xcrun metal`.
-gpui-pre-platform = { version = "=0.3.8", features = ["runtime_shaders"] }
 memchr = "2.8.3"
 memmap2 = "0.9.11"
 rayon = "1.12.0"
+
+# The app's GUI: macOS only. Without it, the library and its tests build on Linux too.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-kit = "=0.7.1"
+# No Xcode on this Mac: compile the Metal shaders at launch, not with `xcrun metal`.
+gpui-pre-platform = { version = "=0.3.8", features = ["runtime_shaders"] }
+
+# The app that people use (bundle.sh, and so the release workflow): link-time optimization, one
+# code unit, no symbols. 28.7 MB → about 17.6 MB, the same speed; it compiles about 3 times longer,
+# so a plain `cargo build --release` stays as it is.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true

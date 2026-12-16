@@ -288,6 +288,24 @@ impl Reader {
                     cx.notify();
                 },
             )))
+            .child(
+                h_flex()
+                    .id("dups-col")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .text_size(px(12.5))
+                    .text_color(t.ink)
+                    .hover(|s| s.bg(t.hover))
+                    .child(if self.dups.is_some() { "Show all rows" } else { "Find duplicates" })
+                    .on_click(cx.listener(move |r: &mut Reader, _: &ClickEvent, _, cx| {
+                        let Some(g) = &mut r.grid else { return };
+                        g.menu = None;
+                        r.dups = if r.dups.is_some() { None } else { Some((g.key_cols(c), None)) };
+                        r.dirty = true;
+                        r.rescan(cx);
+                    })),
+            )
             .on_mouse_down_out(cx.listener(|r: &mut Reader, _: &MouseDownEvent, _, cx| {
                 if let Some(g) = &mut r.grid {
                     g.menu = None;

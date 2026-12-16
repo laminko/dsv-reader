@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.11.0 — 2026-12-16
+
+Changed:
+
+- The status bar shows how many rows you selected, for example "10 rows selected". It no longer shows the delimiter, the record delimiter, the header reason, or the times. The toolbar still shows the delimiter and the header.
+- The Record viewer is closed at the first start. After that, it opens as you left it.
+- Columns: when all columns show, "Show all" changes to "Hide all". Click it, then select only the columns that you want.
+- The grid shows a line at the right edge of each column, in the header and in the rows. To resize a column, drag the line next to its name.
+
+- `dsv-reader profile` with Exact is faster and uses less memory: 6.3–7.4 s and 192 MB for the 1.1 GB test file, not 9.9–12.6 s and 218 MB. The output does not change.
+- The app is smaller: its binary is 17.7 MB, not 28.7 MB, with the same speed.
+
+Added:
+
+- Command palette: press ⌘K, type a part of an action name, then press Return. It has the actions of the toolbar, the menus, and the keys: open, parsing, save, export, search, filters, sort, copy, copy as SQL, panes, columns, text size, theme, and zebra rows.
+- JSON Lines: a `.jsonl` or `.ndjson` file opens as a table, with one column for each key. Save writes a new CSV file.
+- JSON: a `.json` file with an array of objects opens as a table too. Each item of the array is a row.
+- Copy as SQL: the **Copy** button has **Copy as SQL INSERT** and **Copy as SQL CREATE TABLE + INSERT**. The column types come from the detected types.
+- Find duplicates: right-click a column name, then click **Find duplicates**. The grid shows only the rows whose key repeats, with each group together. For a key of more columns, select the columns first.
+- ⌘+click selects cells, rows, or columns that are not next to each other. A second ⌘+click on the same one removes it. ⌘C copies the selected rows (or columns) in the order of the grid. The status bar counts each selected row one time.
+
 ## 0.10.0 — 2026-10-07
 
 New:

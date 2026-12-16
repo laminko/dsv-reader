@@ -692,6 +692,242 @@ pub fn count_bad_utf8(mut b: &[u8]) -> usize {
     bad
 }
 
+fn json_space(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    i
+}
+
+/// The JSON string that starts at the `"` at `b[i]`: its text, unescaped, goes to `out`. The index after it.
+fn json_string(b: &[u8], mut i: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let hex = |at: usize| b.get(at..at + 4).and_then(|h| u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+    i += 1;
+    loop {
+        let k = memchr::memchr2(b'"', b'\\', &b[i..])?;
+        out.extend_from_slice(&b[i..i + k]);
+        i += k;
+        if b[i] == b'"' {
+            return Some(i + 1);
+        }
+        let (c, next) = match *b.get(i + 1)? {
+            b'u' => {
+                let hi = hex(i + 2)?;
+                // A surrogate pair: two escapes for one character.
+                match (hi, b.get(i + 6..i + 8)) {
+                    (0xD800..=0xDBFF, Some(b"\\u")) => match hex(i + 8) {
+                        Some(lo @ 0xDC00..=0xDFFF) => (char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)), i + 12),
+                        _ => (None, i + 6),
+                    },
+                    _ => (char::from_u32(hi), i + 6),
+                }
+            }
+            e => (
+                Some(match e {
+                    b'n' => '\n',
+                    b't' => '\t',
+                    b'r' => '\r',
+                    b'b' => '\u{8}',
+                    b'f' => '\u{c}',
+                    c => c as char,
+                }),
+                i + 2,
+            ),
+        };
+        out.extend_from_slice(c.unwrap_or('\u{FFFD}').encode_utf8(&mut [0; 4]).as_bytes());
+        i = next;
+    }
+}
+
+/// The JSON value at `b[i..]` as a cell, added to `out`: a string unescaped; `null` empty; a
+/// number, `true`, `false`, an object, or an array as its text in the file. The index after it.
+fn json_value(b: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let i = json_space(b, i);
+    let end = match *b.get(i)? {
+        b'"' => return json_string(b, i, out),
+        b'{' | b'[' => {
+            // To the bracket that closes it; brackets in strings do not count.
+            let (mut depth, mut j, mut skip) = (0usize, i, Vec::new());
+            loop {
+                match *b.get(j)? {
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => depth -= 1,
+                    b'"' => j = json_string(b, j, &mut skip)? - 1,
+                    _ => {}
+                }
+                j += 1;
+                if depth == 0 {
+                    break j;
+                }
+            }
+        }
+        b'n' if b[i..].starts_with(b"null") => return Some(i + 4),
+        b't' if b[i..].starts_with(b"true") => i + 4,
+        b'f' if b[i..].starts_with(b"false") => i + 5,
+        _ => match i + b[i..].iter().take_while(|c| matches!(c, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')).count() {
+            end if end > i => end,
+            _ => return None,
+        },
+    };
+    out.extend_from_slice(&b[i..end]);
+    Some(end)
+}
+
+/// One JSON object line: each member's key and cell, as ranges in `keys` and `vals`.
+#[derive(Default)]
+struct Members {
+    keys: Vec<u8>,
+    vals: Vec<u8>,
+    at: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+}
+
+/// Reads a line that holds one JSON object into `m`. False when it is not one object.
+fn json_object(line: &[u8], m: &mut Members) -> bool {
+    m.keys.clear();
+    m.vals.clear();
+    m.at.clear();
+    let mut i = json_space(line, 0);
+    if line.get(i) != Some(&b'{') {
+        return false;
+    }
+    i = json_space(line, i + 1);
+    if line.get(i) != Some(&b'}') {
+        loop {
+            let (k, v) = (m.keys.len(), m.vals.len());
+            let Some(j) = (line.get(i) == Some(&b'"')).then(|| json_string(line, i, &mut m.keys)).flatten() else { return false };
+            i = json_space(line, j);
+            let Some(j) = (line.get(i) == Some(&b':')).then(|| json_value(line, i + 1, &mut m.vals)).flatten() else { return false };
+            m.at.push((k..m.keys.len(), v..m.vals.len()));
+            i = json_space(line, j);
+            match line.get(i) {
+                Some(b',') => i = json_space(line, i + 1),
+                Some(b'}') => break,
+                _ => return false,
+            }
+        }
+    }
+    json_space(line, i + 1) == line.len()
+}
+
+/// A CSV cell: in double quotes, each one doubled, when it holds a comma, a quote, or a line break.
+fn csv_cell(out: &mut Vec<u8>, v: &[u8]) {
+    if v.iter().any(|c| matches!(c, b',' | b'"' | b'\n' | b'\r')) {
+        out.push(b'"');
+        for &c in v {
+            out.extend_from_slice(if c == b'"' { b"\"\"" } else { std::slice::from_ref(&c) });
+        }
+        out.push(b'"');
+    } else {
+        out.extend_from_slice(v);
+    }
+}
+
+/// The lines that are not blank.
+fn json_lines(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    raw.split(|&c| c == LF).filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+}
+
+/// JSON Lines as CSV text: each line is a record for `records_to_csv`. Blank lines are skipped.
+pub fn jsonl_to_csv(raw: &[u8]) -> Vec<u8> {
+    records_to_csv(&json_lines(&raw[bom_len(raw)..]).collect::<Vec<_>>())
+}
+
+/// A JSON file as CSV text: each item of a top-level array is a record for `records_to_csv`.
+/// A file that does not start with `[` reads as JSON Lines. Text after the array, or from where
+/// the array stops being JSON, adds its lines as records.
+// Limit: one object that holds the array, such as {"rows": [...]}, shows its lines, not the rows.
+pub fn json_to_csv(raw: &[u8]) -> Vec<u8> {
+    let raw = &raw[bom_len(raw)..];
+    let mut i = json_space(raw, 0);
+    if raw.get(i) != Some(&b'[') {
+        return jsonl_to_csv(raw);
+    }
+    let (mut recs, mut skip) = (Vec::new(), Vec::new());
+    i = json_space(raw, i + 1);
+    loop {
+        if raw.get(i) == Some(&b']') {
+            i += 1;
+            break;
+        }
+        skip.clear();
+        let Some(end) = json_value(raw, i, &mut skip) else { break };
+        recs.push(&raw[i..end]);
+        i = json_space(raw, end);
+        if raw.get(i) == Some(&b',') {
+            i = json_space(raw, i + 1);
+        }
+    }
+    recs.extend(json_lines(&raw[i..]));
+    records_to_csv(&recs)
+}
+
+/**
+ * JSON records as CSV text with a header line: each key is a column, in the order it first shows
+ * in the file. A record that is not one object goes into the first column as its text. Two passes
+ * over the records, each in parallel parts: the keys, then the rows.
+ */
+fn records_to_csv(lines: &[&[u8]]) -> Vec<u8> {
+    let firsts: Vec<Vec<Vec<u8>>> = lines
+        .par_chunks(CHUNK)
+        .map(|part| {
+            let (mut m, mut seen, mut keys) = (Members::default(), std::collections::HashSet::<Vec<u8>>::new(), Vec::new());
+            for l in part {
+                if json_object(l, &mut m) {
+                    for (k, _) in &m.at {
+                        if !seen.contains(&m.keys[k.clone()]) {
+                            seen.insert(m.keys[k.clone()].to_vec());
+                            keys.push(m.keys[k.clone()].to_vec());
+                        }
+                    }
+                }
+            }
+            keys
+        })
+        .collect();
+    let (mut keys, mut at) = (Vec::new(), HashMap::<Vec<u8>, usize>::new());
+    for k in firsts.into_iter().flatten() {
+        if !at.contains_key(&k) {
+            at.insert(k.clone(), keys.len());
+            keys.push(k);
+        }
+    }
+    if keys.is_empty() {
+        keys.push(b"line".to_vec());
+    }
+    let row = |out: &mut Vec<u8>, cells: &mut dyn Iterator<Item = &[u8]>| {
+        for (j, v) in cells.enumerate() {
+            if j > 0 {
+                out.push(b',');
+            }
+            csv_cell(out, v);
+        }
+        out.push(LF);
+    };
+    let parts: Vec<Vec<u8>> = lines
+        .par_chunks(CHUNK)
+        .map(|part| {
+            let (mut out, mut m, mut cells) = (Vec::new(), Members::default(), vec![0..0; keys.len()]);
+            for l in part {
+                cells.fill(0..0);
+                if json_object(l, &mut m) {
+                    for (k, v) in &m.at {
+                        cells[at[&m.keys[k.clone()]]] = v.clone();
+                    }
+                    row(&mut out, &mut cells.iter().map(|r| &m.vals[r.clone()]));
+                } else {
+                    let l = l.strip_suffix(b"\r").unwrap_or(l);
+                    row(&mut out, &mut std::iter::once(l).chain(std::iter::repeat_n(&b""[..], keys.len() - 1)));
+                }
+            }
+            out
+        })
+        .collect();
+    let mut out = Vec::new();
+    row(&mut out, &mut keys.iter().map(Vec::as_slice));
+    out.extend(concat(parts));
+    out
+}
+
 /// The file as UTF-8: mapped when it is UTF-8, else decoded once.
 pub enum Bytes {
     Map(memmap2::Mmap),
@@ -757,6 +993,8 @@ pub struct Doc {
     pub names: Vec<String>,
     pub dtypes: Vec<Dtype>,
     pub reads: Vec<Reading>,
+    /// A file that the app turned into CSV text to open it: "JSON Lines" or "JSON". None for a delimited file.
+    pub source: Option<&'static str>,
     /// The first 1,001 records, for header and dtype detection.
     sample: Vec<Vec<String>>,
     ranks: Ranks,
@@ -770,6 +1008,20 @@ impl Doc {
         // Limit: a mapped file that shrinks on disk while open can crash the app (SIGBUS); copy it if that matters.
         let map = if file.metadata()?.len() == 0 { None } else { Some(unsafe { memmap2::Mmap::map(&file)? }) };
         let raw: &[u8] = map.as_deref().unwrap_or(&[]);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let kind = match ext.as_str() {
+            "jsonl" | "ndjson" => Some("JSON Lines"),
+            "json" => Some("JSON"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            // As CSV text, in memory: comma, double quote, a header line. The parsing choices do not apply.
+            let opts = Opts { delim: Some(",".into()), quote: "\"".into(), header: Some(true), encoding: Some("utf-8"), ..opts.clone() };
+            let csv = if kind == "JSON" { json_to_csv(raw) } else { jsonl_to_csv(raw) };
+            let mut doc = Doc::from_bytes(Bytes::Owned(csv), None, "utf-8", path, &opts, notify);
+            doc.source = Some(kind);
+            return Ok(doc);
+        }
         let encoding = opts.encoding.unwrap_or(match raw {
             [0xFF, 0xFE, ..] => "utf-16le",
             [0xFE, 0xFF, ..] => "utf-16be",
@@ -859,6 +1111,7 @@ impl Doc {
             names: Vec::new(),
             dtypes: Vec::new(),
             reads: Vec::new(),
+            source: None,
             sample,
             ranks: Ranks::default(),
         };
@@ -1211,6 +1464,95 @@ impl Sel {
     }
 }
 
+/// Inclusive (first, last) spans.
+type Spans = Vec<(usize, usize)>;
+
+/// Inclusive spans, sorted and joined where they overlap or touch.
+fn spans(v: impl Iterator<Item = (usize, usize)>) -> Spans {
+    let mut v: Vec<_> = v.collect();
+    v.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The row spans and the column numbers that a copy of the ranges takes: ranges with the same rows
+/// join their columns, ranges with the same columns join their rows, in screen order, each one
+/// time. None for other ranges: the result would hold cells outside them.
+fn pick(sel: &[Sel], cols: &[usize]) -> Option<(Spans, Vec<usize>)> {
+    let (rows, across): (Vec<_>, Vec<_>) = sel.iter().map(Sel::bounds).map(|(t, l, b, r)| ((t, b), (l, r))).unzip();
+    if sel.is_empty() || !(rows.iter().all(|x| *x == rows[0]) || across.iter().all(|x| *x == across[0])) {
+        return None;
+    }
+    Some((spans(rows.into_iter()), spans(across.into_iter()).into_iter().flat_map(|(l, r)| l..=r).filter_map(|k| cols.get(k).copied()).collect()))
+}
+
+/// A name in double quotes, each `"` doubled: ANSI SQL, as PostgreSQL and SQLite read it.
+fn sql_name(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn sql_type(t: Dtype) -> &'static str {
+    match t {
+        Dtype::Int => "BIGINT",
+        Dtype::Float => "DOUBLE PRECISION",
+        Dtype::Bool => "BOOLEAN",
+        Dtype::Date => "DATE",
+        Dtype::DateTime => "TIMESTAMP",
+        Dtype::Time => "TIME",
+        Dtype::String => "TEXT",
+    }
+}
+
+/**
+ * A cell as an SQL value in a column of dtype `t`, read with `r`: NULL when empty; a number, a
+ * boolean, a date (ISO), a date and time (the zone dropped, as the sort drops it), or a time as
+ * that type; text, or a cell that does not read as its column's type, in quotes with `'` doubled.
+ */
+pub fn sql_value(v: &str, t: Dtype, r: &Reading) -> String {
+    let v = v.trim();
+    let text = || format!("'{}'", v.replace('\'', "''"));
+    match t {
+        _ if v.is_empty() => "NULL".into(),
+        Dtype::Int if is_int(v) => v.into(),
+        Dtype::Float if is_float(v, if r.comma { b',' } else { b'.' }) => {
+            if r.comma {
+                v.replace(',', ".")
+            } else {
+                v.into()
+            }
+        }
+        Dtype::Bool if is_bool(v) => v.to_ascii_uppercase(),
+        Dtype::Date => read_date(v, r).map_or_else(text, |ms| format!("'{}'", date_text(ms, DatePat::Iso))),
+        Dtype::DateTime => read_date(v, r).map_or_else(text, |ms| {
+            // The date reading drops the fraction of a second; SQL keeps it.
+            let (s, f) = (ms.rem_euclid(86_400_000) / 1000, frac_ms(v));
+            let frac = if f == 0 { String::new() } else { format!(".{f:03}") };
+            format!("'{} {:02}:{:02}:{:02}{frac}'", date_text(ms, DatePat::Iso), s / 3600, s / 60 % 60, s % 60)
+        }),
+        Dtype::Time => to_time(v).map_or_else(text, |ms| format!("'{}'", time_label(ms))),
+        _ => text(),
+    }
+}
+
+/// The fraction of a second in a written time, in milliseconds: "14:05:09.25+07" gives 250.
+fn frac_ms(v: &str) -> i64 {
+    let b = v.as_bytes();
+    let Some(i) = (0..b.len().saturating_sub(4)).find(|&i| b[i] == b':' && b[i + 1].is_ascii_digit() && b[i + 2].is_ascii_digit() && b[i + 3] == b'.') else { return 0 };
+    let d: String = b[i + 4..].iter().take_while(|c| c.is_ascii_digit()).take(3).map(|&c| c as char).collect();
+    format!("{d:0<3}").parse().unwrap_or(0)
+}
+
+/// How many rows the ranges cover, each row one time.
+pub fn sel_rows(sel: &[Sel]) -> usize {
+    spans(sel.iter().map(|s| (s.ar.min(s.fr), s.ar.max(s.fr)))).iter().map(|(a, b)| b - a + 1).sum()
+}
+
 /// The position of the last value ≤ `x` in an ascending list, or None.
 pub fn floor_index(sorted: &[u32], x: u32) -> Option<usize> {
     sorted.partition_point(|&v| v <= x).checked_sub(1)
@@ -1250,19 +1592,39 @@ pub fn to_tsv(rows: &[Vec<String>]) -> String {
 impl Doc {
     /// The selected values, row by row. `view` maps rows on screen to data rows (None: the
     /// same). `cols` are the shown columns. With `names`, the first line is the names of the
-    /// selected columns.
-    pub fn cells(&self, view: Option<&[u32]>, cols: &[usize], s: Sel, names: bool) -> Vec<Vec<String>> {
-        let (top, left, bottom, right) = s.bounds();
-        let picked = &cols[left.min(cols.len())..(right + 1).min(cols.len())];
-        let mut out = Vec::with_capacity(bottom - top + 1 + names as usize);
+    /// selected columns. Ranges with the same rows join their columns, and ranges with the same
+    /// columns join their rows, in screen order, each one time. None for other ranges: the
+    /// result would hold cells outside them.
+    pub fn cells(&self, view: Option<&[u32]>, cols: &[usize], sel: &[Sel], names: bool) -> Option<Vec<Vec<String>>> {
+        let (rows, picked) = pick(sel, cols)?;
+        let mut out = Vec::with_capacity(rows.iter().map(|(t, bt)| bt - t + 1).sum::<usize>() + names as usize);
         if names {
             out.push(picked.iter().map(|&c| self.names.get(c).cloned().unwrap_or_default()).collect());
         }
-        for k in top..=bottom {
+        for k in rows.into_iter().flat_map(|(t, bt)| t..=bt) {
             let row = self.row(view.map_or(k, |v| v[k] as usize));
             out.push(picked.iter().map(|&c| row.get(c).cloned().unwrap_or_default()).collect());
         }
-        out
+        Some(out)
+    }
+
+    /// The selected cells as SQL, for table `table`: a CREATE TABLE of their columns when `create`,
+    /// then INSERTs of 1,000 rows each. None for ranges that `cells` refuses.
+    pub fn sql(&self, view: Option<&[u32]>, cols: &[usize], sel: &[Sel], table: &str, create: bool) -> Option<String> {
+        let (_, picked) = pick(sel, cols)?;
+        let mut cells = self.cells(view, cols, sel, true)?;
+        let names: Vec<String> = cells.remove(0).iter().map(|n| sql_name(n)).collect();
+        let types: Vec<(Dtype, Reading)> = picked.iter().map(|&c| (self.dtypes.get(c).copied().unwrap_or(Dtype::String), self.reads.get(c).copied().unwrap_or(PLAIN))).collect();
+        let (t, mut out) = (sql_name(table), String::new());
+        if create {
+            let defs: Vec<String> = names.iter().zip(&types).map(|(n, (d, _))| format!("{n} {}", sql_type(*d))).collect();
+            out += &format!("CREATE TABLE {t} ({});\n", defs.join(", "));
+        }
+        for part in cells.chunks(1000) {
+            let rows: Vec<String> = part.iter().map(|row| format!("({})", row.iter().zip(&types).map(|(v, (d, r))| sql_value(v, *d, r)).collect::<Vec<_>>().join(", "))).collect();
+            out += &format!("INSERT INTO {t} ({}) VALUES\n{};\n", names.join(", "), rows.join(",\n"));
+        }
+        Some(out)
     }
 
     /// The `k` longest values of column `col` in the data rows `rows`, longest first. Equal
@@ -1680,6 +2042,12 @@ impl Profile {
 
 type Counts = HashMap<Box<[u8]>, usize>;
 
+/// A value's Exact pair: its 64-bit hash in two halves, then its row. 12 bytes, not 16 as a (u64, u32).
+fn pair(v: &[u8], i: usize) -> [u32; 3] {
+    let h = hash64(v);
+    [(h >> 32) as u32, h as u32, i as u32]
+}
+
 fn hash64(v: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new(); // fixed keys: the same every run
@@ -1929,10 +2297,12 @@ impl Scan {
     }
 
     /// The profile of column `c`: `basic`, with the value counts.
+    /// Exact reads the column once: `basic` makes the (hash, row) pairs in its own pass.
     pub fn profile(&self, rows: Option<&[u32]>, limit: Option<usize>, c: usize, distinct: Distinct, stop: &AtomicBool) -> Profile {
-        let mut p = self.basic(rows, limit, c, distinct, stop);
-        if !p.counted {
-            p.count(self.values(rows, limit, c, distinct, stop));
+        let exact = distinct == Distinct::Exact;
+        let (mut p, pairs) = self.basic_with(rows, limit, c, distinct, stop, exact);
+        if exact {
+            p.count(self.count_pairs(rows, c, pairs));
         }
         p
     }
@@ -1945,11 +2315,16 @@ impl Scan {
      * median. When `stop` is set, it returns early with part of the rows.
      */
     pub fn basic(&self, rows: Option<&[u32]>, limit: Option<usize>, c: usize, distinct: Distinct, stop: &AtomicBool) -> Profile {
+        self.basic_with(rows, limit, c, distinct, stop, false).0
+    }
+
+    /// `basic`; with `pairs`, also the Exact (hash, row) pairs of `values`, from the same pass.
+    fn basic_with(&self, rows: Option<&[u32]>, limit: Option<usize>, c: usize, distinct: Distinct, stop: &AtomicBool, pairs: bool) -> (Profile, Vec<[u32; 3]>) {
         let (t, r) = (self.dtype(c), self.read(c));
         let n = rows.map_or(self.rows(), <[u32]>::len).min(limit.unwrap_or(usize::MAX));
-        // Rows a..a + CHUNK; a number or date goes to `slot`, at the row's place.
+        // Rows a..a + CHUNK; a number or date goes to `slot`, and a value's pair to `ps`, at the row's place.
         let approx = distinct == Distinct::Approx;
-        let work = |a: usize, slot: &mut [f64]| {
+        let work = |a: usize, slot: &mut [f64], ps: &mut [[u32; 3]]| {
             let mut part = Part::new(approx);
             if stop.load(Ordering::Relaxed) {
                 return part;
@@ -1960,17 +2335,24 @@ impl Scan {
                 if let Some(x) = part.add(&cell, t, r) {
                     slot[i - a] = x;
                 }
+                if !ps.is_empty() {
+                    let v = String::from_utf8_lossy(&cell);
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        ps[i - a] = pair(v.as_bytes(), i);
+                    }
+                }
             }
             part
         };
         let numeric = matches!(t, Dtype::Int | Dtype::Float | Dtype::Date | Dtype::DateTime | Dtype::Time);
         let mut nums = if numeric { vec![f64::NAN; n] } else { Vec::new() };
-        let parts: Vec<Part> = if numeric {
-            nums.par_chunks_mut(CHUNK).enumerate().map(|(k, slot)| work(k * CHUNK, slot)).collect()
-        } else {
-            let firsts: Vec<usize> = (0..n).step_by(CHUNK).collect();
-            firsts.par_iter().map(|&a| work(a, &mut [])).collect()
-        };
+        let mut ps = if pairs { vec![[0, 0, u32::MAX]; n] } else { Vec::new() };
+        // A slice of each for each part; an empty one where the column keeps none.
+        let k = n.div_ceil(CHUNK);
+        let slots: Vec<&mut [f64]> = if numeric { nums.chunks_mut(CHUNK).collect() } else { (0..k).map(|_| Default::default()).collect() };
+        let pair_slots: Vec<&mut [[u32; 3]]> = if pairs { ps.chunks_mut(CHUNK).collect() } else { (0..k).map(|_| Default::default()).collect() };
+        let parts: Vec<Part> = slots.into_par_iter().zip(pair_slots).enumerate().map(|(k, (slot, p))| work(k * CHUNK, slot, p)).collect();
         nums.retain(|x| !x.is_nan());
         let mut out = Profile { col: c, ..Default::default() };
         let mut len = (usize::MAX, 0, 0);
@@ -2012,13 +2394,13 @@ impl Scan {
                 out.num = Some(NumStats { min, max, mean, median, std: var.sqrt(), sum });
             }
         }
-        out
+        (out, ps)
     }
 
     /**
      * The value counts of column `c` over the same rows as `basic`: distinct values, values seen
      * once, and the 10 most common. Cells are read trimmed; empty cells do not count.
-     * Exact: a 64-bit hash and the row of every cell (16 bytes a row), sorted in place; equal
+     * Exact: a 64-bit hash and the row of every cell (12 bytes a row), sorted in place; equal
      * hashes are one value. Two values share a hash about once in 10^12 pairs: for 6.5 million
      * values, about 1 chance in a million that two of them count as one.
      * Approx: a HyperLogLog and a Misra-Gries summary for each part of the rows (`basic` makes
@@ -2055,8 +2437,8 @@ impl Scan {
             }
             return Values { distinct: hll.count(), unique: None, top: top_values(mg.iter().map(|(k, &c)| (&k[..], c))), approx: true };
         }
-        // (hash, row); an empty cell keeps row u32::MAX and is dropped.
-        let mut pairs = vec![(0u64, u32::MAX); n];
+        // An empty cell keeps row u32::MAX and is dropped.
+        let mut pairs = vec![[0, 0, u32::MAX]; n];
         pairs.par_chunks_mut(CHUNK).enumerate().for_each(|(k, slot)| {
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -2068,16 +2450,21 @@ impl Scan {
                 let s = String::from_utf8_lossy(&cell);
                 let s = s.trim();
                 if !s.is_empty() {
-                    *p = (hash64(s.as_bytes()), i as u32);
+                    *p = pair(s.as_bytes(), i);
                 }
             }
         });
-        pairs.retain(|p| p.1 != u32::MAX);
-        pairs.par_sort_unstable_by_key(|p| p.0);
+        self.count_pairs(rows, c, pairs)
+    }
+
+    /// Exact value counts of column `c` from its (hash, row) pairs: equal hashes are one value.
+    fn count_pairs(&self, rows: Option<&[u32]>, c: usize, mut pairs: Vec<[u32; 3]>) -> Values {
+        pairs.retain(|p| p[2] != u32::MAX);
+        pairs.par_sort_unstable_by_key(|p| (p[0], p[1]));
         let (mut out, mut best) = (Values::default(), Vec::<(usize, u32)>::with_capacity(TOP + 1));
         out.unique = Some(0);
-        for run in pairs.chunk_by(|a, b| a.0 == b.0) {
-            let (count, first) = (run.len(), run.iter().map(|p| p.1).min().unwrap_or(0));
+        for run in pairs.chunk_by(|a, b| a[..2] == b[..2]) {
+            let (count, first) = (run.len(), run.iter().map(|p| p[2]).min().unwrap_or(0));
             out.distinct += 1;
             if count == 1 {
                 *out.unique.as_mut().unwrap() += 1;
@@ -2098,6 +2485,103 @@ impl Scan {
             })
             .collect();
         out
+    }
+
+    /// The key of row `i` for `duplicates`: each cell of `cols`, read trimmed as `values` reads it,
+    /// after its length. False when every cell is empty.
+    fn key_of(&self, rows: Option<&[u32]>, i: usize, cols: &[usize], scratch: &mut Vec<u8>, parts: &mut [Vec<u8>], key: &mut Vec<u8>) -> bool {
+        let last = cols.iter().copied().max().unwrap_or(0);
+        parts.iter_mut().for_each(Vec::clear);
+        let s = self.body()[rows.map_or(i, |v| v[i] as usize)] as usize;
+        each_field(&self.data, s, &self.d, &self.q, scratch, &mut |k, x| {
+            for (j, _) in cols.iter().enumerate().filter(|&(_, &c)| c == k) {
+                parts[j].extend_from_slice(x);
+            }
+            k < last
+        });
+        key.clear();
+        let mut any = false;
+        for p in parts.iter() {
+            let v = String::from_utf8_lossy(p);
+            let v = v.trim();
+            any |= !v.is_empty();
+            key.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            key.extend_from_slice(v.as_bytes());
+        }
+        any
+    }
+
+    /**
+     * Find duplicates: the rows whose key (the cells of `cols`) repeats, and the group count.
+     * A row with every key cell empty is left out. Groups come biggest first, then by first row;
+     * a group keeps the order of `rows`. A 64-bit hash finds the groups, then the keys are
+     * compared, so two keys with one hash make no false group. Data rows, as `query` gives them.
+     */
+    pub fn duplicates(&self, rows: Option<&[u32]>, cols: &[usize], stop: &AtomicBool) -> (Vec<u32>, usize) {
+        self.duplicates_by(rows, cols, stop, hash64)
+    }
+
+    fn duplicates_by(&self, rows: Option<&[u32]>, cols: &[usize], stop: &AtomicBool, hash: fn(&[u8]) -> u64) -> (Vec<u32>, usize) {
+        let n = rows.map_or(self.rows(), <[u32]>::len);
+        let buffers = || (Vec::new(), vec![Vec::new(); cols.len()], Vec::new());
+        // (hash, place in `rows`); an empty key keeps u32::MAX and is dropped.
+        let mut pairs = vec![(0u64, u32::MAX); n];
+        pairs.par_chunks_mut(CHUNK).enumerate().for_each(|(k, slot)| {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let (mut scratch, mut parts, mut key) = buffers();
+            for (j, p) in slot.iter_mut().enumerate() {
+                if self.key_of(rows, k * CHUNK + j, cols, &mut scratch, &mut parts, &mut key) {
+                    *p = (hash(&key), (k * CHUNK + j) as u32);
+                }
+            }
+        });
+        pairs.retain(|p| p.1 != u32::MAX);
+        pairs.par_sort_unstable();
+        // Runs of one hash with 2 rows or more, as (start, length) in `pairs`.
+        let (mut runs, mut at) = (Vec::new(), 0);
+        for run in pairs.chunk_by(|x, y| x.0 == y.0) {
+            if run.len() > 1 {
+                runs.push((at, run.len()));
+            }
+            at += run.len();
+        }
+        // A run with two keys in it: sort it by key, then each key with 2 rows or more is a group.
+        let mixed: Vec<usize> = (0..runs.len())
+            .into_par_iter()
+            .filter(|&r| {
+                let ((mut scratch, mut parts, mut key), mut first) = (buffers(), Vec::new());
+                let (s, l) = runs[r];
+                self.key_of(rows, pairs[s].1 as usize, cols, &mut scratch, &mut parts, &mut first);
+                pairs[s + 1..s + l].iter().any(|p| !self.key_of(rows, p.1 as usize, cols, &mut scratch, &mut parts, &mut key) || key != first)
+            })
+            .collect();
+        for r in mixed.into_iter().rev() {
+            let (s, l) = runs.remove(r);
+            let (mut scratch, mut parts, mut key) = buffers();
+            let mut keyed: Vec<(Vec<u8>, (u64, u32))> = pairs[s..s + l]
+                .iter()
+                .map(|&p| {
+                    self.key_of(rows, p.1 as usize, cols, &mut scratch, &mut parts, &mut key);
+                    (key.clone(), p)
+                })
+                .collect();
+            keyed.sort_unstable();
+            let mut at = s;
+            for g in keyed.chunk_by(|x, y| x.0 == y.0) {
+                if g.len() > 1 {
+                    runs.push((at, g.len()));
+                }
+                for (j, (_, p)) in g.iter().enumerate() {
+                    pairs[at + j] = *p;
+                }
+                at += g.len();
+            }
+        }
+        runs.sort_unstable_by_key(|&(s, l)| (std::cmp::Reverse(l), pairs[s].1));
+        let out = runs.iter().flat_map(|&(s, l)| &pairs[s..s + l]).map(|p| rows.map_or(p.1, |v| v[p.1 as usize])).collect();
+        (out, runs.len())
     }
 }
 
@@ -3044,13 +3528,13 @@ mod tests {
     fn copy_a_cell_rectangle_with_and_without_field_names() {
         let t = cities();
         let s = Sel { ar: 1, ac: 2, fr: 0, fc: 1 };
-        assert_eq!(t.cells(Some(&[0, 1, 2]), &[0, 1, 2], s, false), rows(&[&["Oslo", "30"], &["Lima", "41"]]));
-        assert_eq!(t.cells(Some(&[0, 1, 2]), &[0, 1, 2], s, true), rows(&[&["city", "age"], &["Oslo", "30"], &["Lima", "41"]]));
+        assert_eq!(t.cells(Some(&[0, 1, 2]), &[0, 1, 2], &[s], false), Some(rows(&[&["Oslo", "30"], &["Lima", "41"]])));
+        assert_eq!(t.cells(Some(&[0, 1, 2]), &[0, 1, 2], &[s], true), Some(rows(&[&["city", "age"], &["Oslo", "30"], &["Lima", "41"]])));
     }
     #[test]
     fn copy_rows_by_shown_columns() {
         let s = Sel { ar: 0, ac: 0, fr: 1, fc: 1 };
-        assert_eq!(cities().cells(Some(&[0, 1, 2]), &[0, 2], s, false), rows(&[&["Ann", "30"], &["Bob", "41"]]));
+        assert_eq!(cities().cells(Some(&[0, 1, 2]), &[0, 2], &[s], false), Some(rows(&[&["Ann", "30"], &["Bob", "41"]])));
     }
     #[test]
     fn copy_columns_by_filtered_rows() {
@@ -3058,7 +3542,118 @@ mod tests {
         let oslo = q(&t, "", &[], &[flt(1, Op::Equals, "oslo", "")]);
         assert_eq!(oslo, [0, 2]);
         let s = Sel { ar: 0, ac: 1, fr: 1, fc: 1 };
-        assert_eq!(t.cells(Some(&oslo), &[0, 1, 2], s, false), rows(&[&["Oslo"], &["Oslo"]]));
+        assert_eq!(t.cells(Some(&oslo), &[0, 1, 2], &[s], false), Some(rows(&[&["Oslo"], &["Oslo"]])));
+    }
+    #[test]
+    fn copy_ranges_with_the_same_columns_or_the_same_rows() {
+        let t = cities();
+        // Rows 2 and 0, whole: screen order, the overlap one time.
+        let (r2, r0) = (Sel { ar: 2, ac: 0, fr: 2, fc: 2 }, Sel { ar: 0, ac: 2, fr: 0, fc: 0 });
+        assert_eq!(t.cells(None, &[0, 1, 2], &[r2, r0, r0], false), Some(rows(&[&["Ann", "Oslo", "30"], &["Cid", "Oslo", "25"]])));
+        // Columns age and name, every row, with their names.
+        let (age, name) = (Sel { ar: 0, ac: 2, fr: 2, fc: 2 }, Sel { ar: 2, ac: 0, fr: 0, fc: 0 });
+        assert_eq!(t.cells(None, &[0, 1, 2], &[age, name], true), Some(rows(&[&["name", "age"], &["Ann", "30"], &["Bob", "41"], &["Cid", "25"]])));
+    }
+    #[test]
+    fn copy_refuses_ranges_with_other_rows_and_other_columns() {
+        assert_eq!(cities().cells(None, &[0, 1, 2], &[Sel::at(0, 0), Sel::at(1, 1)], false), None);
+        assert_eq!(cities().cells(None, &[0, 1, 2], &[], false), None);
+    }
+    fn twins() -> Doc {
+        table("id,first,last\n1,Ann,Lee\n2,Bob,Kim\n3,Ann,Lee\n4,Cid,Kim\n5, Bob ,Kim\n6,,\n7,,\n8,Ann,Ray\n9,Dan,\n10,Dan,", ",")
+    }
+    fn dups(t: &Doc, rows: Option<&[u32]>, cols: &[usize], hash: fn(&[u8]) -> u64) -> (Vec<u32>, usize) {
+        t.scan().unwrap().duplicates_by(rows, cols, &AtomicBool::new(false), hash)
+    }
+    #[test]
+    fn duplicates_by_one_column_and_by_two() {
+        // Every hash equal as well: the keys alone must make the groups.
+        for hash in [hash64, |_: &[u8]| 0] {
+            let t = twins();
+            // Ann 3 rows, then Bob (" Bob " trimmed) and Dan, 2 rows each, by first row. Rows 6 and 7 have empty keys.
+            assert_eq!(dups(&t, None, &[1], hash), (vec![0, 2, 7, 1, 4, 8, 9], 3));
+            // One empty cell in a key of two is a value: (Dan, "") repeats.
+            assert_eq!(dups(&t, None, &[1, 2], hash), (vec![0, 2, 1, 4, 8, 9], 3));
+            assert_eq!(dups(&t, None, &[2, 1], hash), (vec![0, 2, 1, 4, 8, 9], 3));
+            assert_eq!(dups(&t, None, &[0], hash), (vec![], 0));
+            // Filtered rows, in their order: data rows, as the grid shows them.
+            assert_eq!(dups(&t, Some(&[7, 2, 1]), &[1], hash), (vec![7, 2], 1));
+        }
+    }
+    #[test]
+    fn sql_values_by_type() {
+        let dmy = Reading { comma: true, order: Order::Dmy, short_year: false };
+        assert_eq!(sql_value("O'Neil", Dtype::String, &PLAIN), "'O''Neil'");
+        assert_eq!(sql_value("", Dtype::Int, &PLAIN), "NULL");
+        assert_eq!(sql_value("  ", Dtype::String, &PLAIN), "NULL");
+        assert_eq!(sql_value(" 42 ", Dtype::Int, &PLAIN), "42");
+        assert_eq!(sql_value("1,5", Dtype::Float, &dmy), "1.5");
+        assert_eq!(sql_value("31/01/2024", Dtype::Date, &dmy), "'2024-01-31'");
+        assert_eq!(sql_value("2024-01-31 14:05:09.25+07", Dtype::DateTime, &PLAIN), "'2024-01-31 14:05:09.250'");
+        assert_eq!(sql_value("2024-01-31T14:05", Dtype::DateTime, &PLAIN), "'2024-01-31 14:05:00'");
+        assert_eq!(sql_value("1:02:03", Dtype::Time, &PLAIN), "'1:02:03'");
+        assert_eq!(sql_value("True", Dtype::Bool, &PLAIN), "TRUE");
+        // A cell that does not read as its column's type goes as text: the database reports it.
+        assert_eq!(sql_value("n/a", Dtype::Int, &PLAIN), "'n/a'");
+        assert_eq!(sql_value("32/13/2024", Dtype::Date, &dmy), "'32/13/2024'");
+        assert_eq!(sql_name("a\"b"), "\"a\"\"b\"");
+    }
+    #[test]
+    fn sql_of_a_selection() {
+        let s = [Sel { ar: 0, ac: 0, fr: 1, fc: 2 }];
+        let want = "CREATE TABLE \"cities\" (\"name\" TEXT, \"city\" TEXT, \"age\" BIGINT);\nINSERT INTO \"cities\" (\"name\", \"city\", \"age\") VALUES\n('Ann', 'Oslo', 30),\n('Bob', 'Lima', 41);\n";
+        assert_eq!(cities().sql(None, &[0, 1, 2], &s, "cities", true).as_deref(), Some(want));
+        assert_eq!(cities().sql(None, &[0, 1, 2], &s, "cities", false).as_deref(), want.split_once('\n').map(|w| w.1));
+        assert_eq!(cities().sql(None, &[0, 1, 2], &[Sel::at(0, 0), Sel::at(1, 1)], "cities", true), None);
+    }
+    #[test]
+    fn sql_inserts_take_1000_rows_each() {
+        let v: Vec<String> = (0..2500).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+        let t = one_col(Dtype::Int, &refs);
+        let sql = t.sql(None, &[0], &[Sel { ar: 0, ac: 0, fr: 2499, fc: 0 }], "t", false).unwrap();
+        assert_eq!(sql.matches("INSERT INTO").count(), 3);
+        assert_eq!(sql.lines().filter(|l| l.starts_with('(')).count(), 2500);
+    }
+    fn jsonl(s: &str) -> String {
+        String::from_utf8(jsonl_to_csv(s.as_bytes())).unwrap()
+    }
+    #[test]
+    fn jsonl_strings_unescape() {
+        let csv = jsonl(r#"{"a": "x\"y\\z\n", "b": "\u00e9\ud83d\ude00\t/"}"#);
+        assert_eq!(csv, "a,b\n\"x\"\"y\\z\n\",é😀\t/\n");
+    }
+    #[test]
+    fn jsonl_numbers_and_literals_keep_their_text() {
+        assert_eq!(jsonl(r#"{"n":1.50,"m":-2e3,"t":true,"f":false,"z":null}"#), "n,m,t,f,z\n1.50,-2e3,true,false,\n");
+    }
+    #[test]
+    fn jsonl_nested_values_and_later_keys() {
+        // A key first seen on line 2 is a column too; a nested value is its JSON text, quoted for CSV.
+        let csv = jsonl("{\"a\":1}\n{\"b\":{\"x\":[1,\"]\"]},\"a\":2}\n");
+        assert_eq!(csv, "a,b\n1,\n2,\"{\"\"x\"\":[1,\"\"]\"\"]}\"\n");
+        let t = table(&csv, ",");
+        assert_eq!((t.rows(), t.names.clone()), (2, vec!["a".to_string(), "b".to_string()]));
+    }
+    #[test]
+    fn jsonl_skips_blank_lines_and_keeps_a_bad_line_as_text() {
+        assert_eq!(jsonl("{\"a\":1}\r\n\n  \nnot json\n{\"a\":2} x\n{\"a\":3}"), "a\n1\nnot json\n\"{\"\"a\"\":2} x\"\n3\n");
+    }
+    #[test]
+    fn json_array_items_are_rows() {
+        let json = |s: &str| String::from_utf8(json_to_csv(s.as_bytes())).unwrap();
+        // Pretty-printed, a trailing comma, an item that is not an object.
+        assert_eq!(json("\u{FEFF} [\n  {\"a\": 1,\n   \"b\": \"x,y\"},\n  {\"a\": 2},\n  7,\n]\n"), "a,b\n1,\"x,y\"\n2,\n7,\n");
+        assert_eq!(json("[]"), "line\n");
+        // Not an array: JSON Lines. A broken array: its rest, line by line.
+        assert_eq!(json("{\"a\":1}\n{\"a\":2}"), "a\n1\n2\n");
+        assert_eq!(json("[{\"a\":1}, oops\n{\"a\":3}"), "a\n1\noops\n3\n");
+    }
+    #[test]
+    fn selected_rows_count_each_row_one_time() {
+        assert_eq!(sel_rows(&[Sel { ar: 1, ac: 0, fr: 3, fc: 0 }, Sel { ar: 5, ac: 2, fr: 2, fc: 2 }]), 5);
+        assert_eq!(sel_rows(&[Sel::at(0, 0), Sel::at(9, 1), Sel::at(9, 4)]), 2);
+        assert_eq!(sel_rows(&[]), 0);
     }
     #[test]
     fn select_arrow_moves_stop_at_the_edges() {
@@ -3068,6 +3663,12 @@ mod tests {
         let far = Sel { ar: 0, ac: 0, fr: 2, fc: 1 };
         assert_eq!(far.step(1, 1, true, 3, 2), far);
         assert_eq!(far.step(1, 0, false, 3, 2), Sel { ar: 1, ac: 0, fr: 1, fc: 0 });
+    }
+    #[test]
+    fn selected_rows_count_in_either_direction() {
+        assert_eq!(sel_rows(&[Sel { ar: 451, ac: 1, fr: 460, fc: 6 }]), 10);
+        assert_eq!(sel_rows(&[Sel { ar: 460, ac: 6, fr: 451, fc: 1 }]), 10);
+        assert_eq!(sel_rows(&[Sel::at(5, 3)]), 1);
     }
     fn letters() -> Doc {
         one_col(Dtype::String, &["bb", "a", "dddd", "cc", "eeee", "fff"])
@@ -3343,6 +3944,29 @@ mod tests {
         let a = prof(&t, None, None, 0, Distinct::Approx);
         assert_eq!((a.unique, a.range), (None, p.range));
         assert_eq!(prof(&one_col(Dtype::Int, &["3", "1"]), None, None, 0, Distinct::Exact).range, None);
+    }
+    #[test]
+    fn one_pass_exact_counts_equal_values_over_many_chunks() {
+        // A text column and a number column: the pairs come with and without the f64s.
+        for t in [Dtype::String, Dtype::Int] {
+            let v: Vec<String> = (0..3 * CHUNK + 777)
+                .map(|i| {
+                    if i % 13 == 0 {
+                        String::new()
+                    } else if i % 5 == 0 {
+                        format!("{i}")
+                    } else {
+                        format!("{}", i % 97)
+                    }
+                })
+                .collect();
+            let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+            let scan = one_col(t, &refs).scan().unwrap();
+            let stop = AtomicBool::new(false);
+            let (p, v) = (scan.profile(None, None, 0, Distinct::Exact, &stop), scan.values(None, None, 0, Distinct::Exact, &stop));
+            assert_eq!((p.distinct, p.unique, &p.top), (v.distinct, v.unique, &v.top));
+            assert_eq!(p.rows - p.empty, 3 * CHUNK + 777 - (3 * CHUNK + 777).div_ceil(13));
+        }
     }
     #[test]
     fn exact_value_counts_match_a_plain_count_over_many_chunks() {

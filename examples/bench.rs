@@ -2,8 +2,9 @@
 //! --check: parses every record and compares the count with the index.
 //! --query: times search, a filter, and sorts on the done index.
 //! --sort COL: one sort on column COL alone, for its peak memory (`/usr/bin/time -l`).
+//! --dups COLS: Find duplicates by the columns COLS (numbers, joined by commas), RUNS times.
 //!
-//! cargo run --release --example bench -- PATH [RUNS] [--check] [--query] [--sort COL]
+//! cargo run --release --example bench -- PATH [RUNS] [--check] [--query] [--sort COL] [--dups COLS]
 
 use dsv_reader::{Dir, Distinct, Doc, Filter, Op, Opts, Sel, SortKey, parse_record, to_tsv};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,7 +88,8 @@ fn main() -> std::io::Result<()> {
         }
         let cols: Vec<usize> = (0..20).collect();
         let s = Sel { ar: 0, ac: 0, fr: 9_999, fc: 19 };
-        time("copy 10,000 × 20 as TSV, bytes", &|| to_tsv(&doc.cells(None, &cols, s, true)).len());
+        time("copy 10,000 × 20 as TSV, bytes", &|| to_tsv(&doc.cells(None, &cols, &[s], true).unwrap_or_default()).len());
+        time("copy 10,000 × 20 as SQL, bytes", &|| doc.sql(None, &cols, &[s], "big", true).map_or(0, |q| q.len()));
         let out = path.with_file_name("dsv-reader-export.csv");
         let all_cols: Vec<usize> = (0..doc.names.len()).collect();
         let t = Instant::now();
@@ -117,6 +119,18 @@ fn main() -> std::io::Result<()> {
         // FNV-1a over the order, so two builds can be compared.
         let hash = sorted.iter().fold(0xcbf29ce484222325u64, |h, &r| r.to_le_bytes().iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
         println!("sort {}: {} rows in {ms:.0} ms · order hash {hash:016x} · first {firsts:?}", doc.names[col], sorted.len());
+    }
+    if let Some(cols) = args.iter().position(|a| a == "--dups").and_then(|i| args.get(i + 1)) {
+        let cols: Vec<usize> = cols.split(',').filter_map(|c| c.parse().ok()).collect();
+        let doc = Doc::open(path, &Opts::default(), || {})?;
+        wait(&doc);
+        let scan = doc.scan().unwrap();
+        let names: Vec<&str> = cols.iter().map(|&c| doc.names[c].as_str()).collect();
+        for run in 1..=runs {
+            let t = Instant::now();
+            let (rows, groups) = scan.duplicates(None, &cols, &AtomicBool::new(false));
+            println!("dups {} run {run}: {} rows in {groups} groups, {:.0} ms", names.join(","), rows.len(), t.elapsed().as_secs_f64() * 1e3);
+        }
     }
     if let Some(i) = args.iter().position(|a| a == "--profile") {
         let distinct = if args.get(i + 1).map(String::as_str) == Some("exact") { Distinct::Exact } else { Distinct::Approx };

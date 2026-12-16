@@ -6,8 +6,8 @@
 //! in a 1600 × 1000 window, as the egui app does, and prints the draw time.
 //! DSV_SEARCH=text then searches and prints the scan time and rows; DSV_GOTO=row goes to a row.
 //! DSV_THEME=light|dark starts in that theme without saving it, for screenshots; DSV_SIZE=WxH sets the window size.
-//! DSV_VIEWER=0 starts with the Record viewer closed; DSV_HOLD=1 keeps the window open after the bench report.
-//! DSV_OPEN=parse|scope|columns|font|save opens that popover or the Save dialog, for screenshots.
+//! DSV_VIEWER=0|1 starts with the Record viewer closed or open, not saved; DSV_HOLD=1 keeps the window open after the bench report.
+//! DSV_OPEN=parse|scope|columns|font|save|palette opens that popover, the Save dialog, or the ⌘K palette, for screenshots.
 //! DSV_PROFILE=1000|all|auto opens the Profile and waits for it; DSV_DISTINCT=exact|approx sets its choice.
 //! It profiles every column; DSV_CARDS=screen profiles only the cards on screen, as the app does.
 //! DSV_TOP=column then filters on that column's most common Profile value, as a click on it does;
@@ -22,12 +22,13 @@ mod file;
 mod grid;
 mod mac;
 mod menu;
+mod palette;
 mod pane;
 mod toolbar;
 
 use dsv_reader as dsv;
 
-use dsv::{Dir, Doc, Filter, Kind, Opts, Sel, Show, SortKey, floor_index, predicate, to_tsv};
+use dsv::{Dir, Doc, Filter, Kind, Opts, Sel, Show, SortKey, floor_index, predicate, sel_rows, to_tsv};
 use file::{Done, Settings, Stamp, Theme, enc_name, eol_text, save, stamp, write_file};
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -52,6 +53,7 @@ actions!(
         FocusSearch,
         FocusGoto,
         ExportFile,
+        OpenPalette,
         MoveUp,
         MoveDown,
         MoveLeft,
@@ -88,6 +90,13 @@ pub enum Tab {
 
 /// Copy takes this many rows at most; Export takes more.
 const COPY_MAX: usize = 1_000_000;
+
+/// What Copy writes: TSV, with the column names or not; or SQL, with a CREATE TABLE or not.
+#[derive(Clone, Copy)]
+pub enum CopyAs {
+    Text(bool),
+    Sql(bool),
+}
 
 /// Scroll frames; DSV_FRAMES sets more, for a profiler.
 fn scroll_frames() -> usize {
@@ -160,6 +169,8 @@ pub struct Reader {
     /// The search changed: scan again once the index is done.
     dirty: bool,
     pub scan_ms: Option<f64>,
+    /// Find duplicates: the key columns, and the group count once the scan is done.
+    pub dups: Option<(Vec<usize>, Option<usize>)>,
     stamp: Option<Stamp>,
     writing: Option<Task<()>>,
     /// A Save wrote over the open file: read it again.
@@ -225,8 +236,15 @@ impl Reader {
                 }
             }),
         ];
+        let settings = Settings::load();
+        // The Viewer opens as it was last left, closed at the first launch. DSV_VIEWER=0|1 overrides it once.
+        let viewer = match std::env::var("DSV_VIEWER").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => settings.viewer,
+        };
         let mut r = Reader {
-            settings: Settings::load(),
+            settings,
             fonts: file::font_files(),
             grid: None,
             opts: Opts::default(),
@@ -239,10 +257,9 @@ impl Reader {
             sort: Vec::new(),
             filters: Vec::new(),
             filter_rows: Vec::new(),
-            // The Viewer opens at each launch, as in the egui app.
-            viewer: std::env::var("DSV_VIEWER").as_deref() != Ok("0"),
+            viewer,
             profile: false,
-            panes: if std::env::var("DSV_VIEWER").as_deref() == Ok("0") { Vec::new() } else { vec![Pane::Viewer] },
+            panes: if viewer { vec![Pane::Viewer] } else { Vec::new() },
             tab: Tab::Cell,
             prof: pane::Prof::default(),
             pane_drag: None,
@@ -253,6 +270,7 @@ impl Reader {
             job: None,
             dirty: false,
             scan_ms: None,
+            dups: None,
             stamp: None,
             writing: None,
             reload: None,
@@ -298,7 +316,7 @@ impl Reader {
     fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.grid = None; // stops the old index thread
         self.stop_job();
-        (self.scope, self.sort, self.filters, self.filter_rows, self.scan_ms, self.note) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, None);
+        (self.scope, self.sort, self.filters, self.filter_rows, self.scan_ms, self.note, self.dups) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, None, None);
         self.prof.stop();
         (self.prof.dirty, self.prof.distinct, self.prof.cols, self.prof.work) = (true, None, None, Default::default());
         self.dirty = true;
@@ -398,7 +416,7 @@ impl Reader {
         }
     }
 
-    /// Starts a scan for the search, filters, and sort once the index is done. A running scan stops.
+    /// Starts a scan for the search, filters, duplicates, and sort once the index is done. A running scan stops.
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
         let Some(scan) = self.dirty.then(|| self.grid.as_ref()?.doc.scan()).flatten() else { return };
         self.dirty = false;
@@ -406,24 +424,34 @@ impl Reader {
         let text = self.search.read(cx).value().to_string();
         let filtered = self.filters.iter().any(|f| predicate(f, scan.dtype(f.col), scan.read(f.col)).is_some());
         let grid = self.grid.as_mut().unwrap();
-        if text.is_empty() && !filtered && self.sort.is_empty() {
+        if text.is_empty() && !filtered && self.sort.is_empty() && self.dups.is_none() {
             self.prof.dirty |= self.prof.filters && grid.view.is_some();
             (grid.view, grid.mark, self.scan_ms) = (None, None, None);
             return cx.notify();
         }
         let (stop, scope, filters, sort) = (Arc::new(AtomicBool::new(false)), self.scope.clone(), self.filters.clone(), self.sort.clone());
-        let s = stop.clone();
+        let (s, key) = (stop.clone(), self.dups.as_ref().map(|d| d.0.clone()));
         let found = cx.background_spawn(async move {
             let hits = scan.query(&text, &scope, &filters, &s);
-            if sort.is_empty() || s.load(Ordering::Relaxed) { hits } else { scan.sort(&hits, &sort) }
+            let (hits, groups) = match key {
+                Some(cols) if !s.load(Ordering::Relaxed) => {
+                    let (rows, groups) = scan.duplicates(Some(&hits), &cols, &s);
+                    (rows, Some(groups))
+                }
+                _ => (hits, None),
+            };
+            (if sort.is_empty() || s.load(Ordering::Relaxed) { hits } else { scan.sort(&hits, &sort) }, groups)
         });
         let task = cx.spawn(async move |this, cx| {
-            let hits = found.await;
+            let (hits, groups) = found.await;
             this.update(cx, |r, cx| {
                 let Some(job) = r.job.take_if(|j| !j.stop.load(Ordering::Relaxed)) else { return };
                 r.scan_ms = Some(job.started.elapsed().as_secs_f64() * 1e3);
+                if let Some(d) = &mut r.dups {
+                    d.1 = groups;
+                }
                 if let Some(g) = &mut r.grid {
-                    (g.view, g.mark, g.sel) = (Some(Arc::new(hits)), None, None);
+                    (g.view, g.mark, g.sel) = (Some(Arc::new(hits)), None, Vec::new());
                     g.top.set(0.0);
                 }
                 r.prof.dirty |= r.prof.filters;
@@ -456,7 +484,7 @@ impl Reader {
         };
         g.top.set(pos as f64);
         g.mark = Some(g.view.as_ref().map_or(pos, |v| v[pos] as usize));
-        g.sel = Some(Sel::at(pos, g.sel.map_or(0, |s| s.ac)));
+        g.sel = vec![Sel::at(pos, g.active().map_or(0, |s| s.ac))];
         self.note = None;
         cx.notify();
     }
@@ -528,23 +556,32 @@ impl Reader {
         self.rescan(cx);
     }
 
-    /// The selection as TSV, with or without the column names, or a note why not.
-    fn copy_text(&self, names: bool) -> Result<(String, usize), String> {
+    /// The selection as TSV (with or without the column names) or as SQL, or a note why not.
+    fn copy_text(&self, how: CopyAs) -> Result<(String, usize), String> {
         let Some(g) = &self.grid else { return Err("No file".into()) };
-        let Some(s) = g.sel else { return Err("Select cells to copy".into()) };
-        let (top, _, bottom, _) = s.bounds();
-        let rows = bottom - top + 1;
+        if g.sel.is_empty() {
+            return Err("Select cells to copy".into());
+        }
+        let rows = sel_rows(&g.sel);
         if rows > COPY_MAX {
             return Err(format!("Copy takes {} rows at most", sep(COPY_MAX)));
         }
-        Ok((to_tsv(&g.doc.cells(g.view.as_deref().map(Vec::as_slice), &g.shown(), s, names)), rows))
+        let (view, cols) = (g.view.as_deref().map(Vec::as_slice), g.shown());
+        let text = match how {
+            CopyAs::Text(names) => g.doc.cells(view, &cols, &g.sel, names).map(|c| to_tsv(&c)),
+            CopyAs::Sql(create) => {
+                let table = g.doc.path.file_stem().map_or("data".into(), |s| s.to_string_lossy().into_owned());
+                g.doc.sql(view, &cols, &g.sel, &table, create)
+            }
+        };
+        Ok((text.ok_or("Copy needs ranges with the same rows or the same columns")?, rows))
     }
 
-    pub fn copy(&mut self, names: bool, cx: &mut Context<Self>) {
-        self.note = Some(match self.copy_text(names) {
+    pub fn copy(&mut self, how: CopyAs, cx: &mut Context<Self>) {
+        self.note = Some(match self.copy_text(how) {
             Ok((text, rows)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                format!("Copied {}", count(rows, "row"))
+                format!("Copied {}{}", count(rows, "row"), if matches!(how, CopyAs::Sql(_)) { " as SQL" } else { "" })
             }
             Err(e) => e,
         });
@@ -597,6 +634,60 @@ impl Reader {
         cx.notify();
     }
 
+    pub fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        TextSelection::clear(window, cx);
+        if let Some(g) = &mut self.grid {
+            g.select_all();
+        }
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        TextSelection::clear(window, cx);
+        if let Some(g) = &mut self.grid {
+            (g.sel, g.menu) = (Vec::new(), None);
+        }
+        cx.notify();
+    }
+
+    /// The read options go back to auto, as "Reset to auto" in the parsing popover.
+    pub fn reset_opts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.other.update(cx, |s, cx| s.set_value("", window, cx));
+        self.set_opts(Opts::default(), window, cx);
+    }
+
+    pub fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        (self.filters, self.filter_rows, self.dirty) = (Vec::new(), Vec::new(), true);
+        self.rescan(cx);
+    }
+
+    pub fn clear_sort(&mut self, cx: &mut Context<Self>) {
+        (self.sort, self.dirty) = (Vec::new(), true);
+        self.rescan(cx);
+    }
+
+    /// Find duplicates off: all rows show again.
+    pub fn clear_dups(&mut self, cx: &mut Context<Self>) {
+        (self.dups, self.dirty) = (None, true);
+        self.rescan(cx);
+    }
+
+    /// All columns show: hide all. Any column hidden: show all.
+    pub fn toggle_all_columns(&mut self, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.grid {
+            (g.hidden, g.sel) = (vec![!g.hidden.contains(&true); g.hidden.len()], Vec::new());
+        }
+        cx.notify();
+    }
+
+    pub fn reset_columns(&mut self, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.grid {
+            g.reset_order();
+            g.sel.clear();
+        }
+        cx.notify();
+    }
+
     /// A key moves the active cell. Text dragged in the Viewer is cleared: ⌘C then copies the new cell.
     fn step(&mut self, dr: isize, dc: isize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
         TextSelection::clear(window, cx);
@@ -622,7 +713,7 @@ impl Reader {
         };
         let up = |r: &mut Reader, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Reader>| {
             if let Some(g) = &mut r.grid {
-                g.release(e.modifiers.shift);
+                g.release(e.modifiers.shift, e.modifiers.platform);
             }
             cx.notify();
         };
@@ -683,30 +774,18 @@ impl Reader {
             .on_action(cx.listener(|r, _: &GridPageDown, window, cx| r.step(2, 0, false, window, cx)))
             .on_action(cx.listener(|r, _: &ExtendPageUp, window, cx| r.step(-2, 0, true, window, cx)))
             .on_action(cx.listener(|r, _: &ExtendPageDown, window, cx| r.step(2, 0, true, window, cx)))
-            .on_action(cx.listener(|r, _: &SelectAll, window, cx| {
-                TextSelection::clear(window, cx);
-                if let Some(g) = &mut r.grid {
-                    g.select_all();
-                }
-                cx.notify();
-            }))
+            .on_action(cx.listener(|r, _: &SelectAll, window, cx| r.select_all(window, cx)))
             // Text dragged in the Viewer copies as text: a field press gives the grid the focus, so ⌘C comes here.
             .on_action(cx.listener(|r, _: &CopyCells, window, cx| {
                 if !TextSelection::has_selection(window, cx) {
-                    return r.copy(false, cx);
+                    return r.copy(CopyAs::Text(false), cx);
                 }
                 let text = TextSelection::selected_text(window, cx);
                 r.note = Some(format!("Copied {}", count(text.chars().count(), "character")));
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 cx.notify();
             }))
-            .on_action(cx.listener(|r, _: &ClearSelection, window, cx| {
-                TextSelection::clear(window, cx);
-                if let Some(g) = &mut r.grid {
-                    (g.sel, g.menu) = (None, None);
-                }
-                cx.notify();
-            }))
+            .on_action(cx.listener(|r, _: &ClearSelection, window, cx| r.clear_selection(window, cx)))
             .child(canvas)
             .children(menu)
             .into_any_element()
@@ -757,7 +836,11 @@ impl Reader {
         };
         let source = g.doc.path.clone();
         let own = source.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let name = if *self.save_new.read(cx) == 1 { self.save_name.read(cx).value().trim().to_string() } else { own };
+        let name = if *self.save_new.read(cx) == 1 { self.save_name.read(cx).value().trim().to_string() } else { own.clone() };
+        if let Some(kind) = g.doc.source.filter(|_| name == own) {
+            self.note = Some(format!("Save cannot overwrite a {kind} file: write a new file"));
+            return cx.notify();
+        }
         let cols = g.shown();
         let fmt = (g.doc.delim.clone(), eol_text(g.doc.eol), g.doc.quote.clone());
         self.spawn_write(cx, move || {
@@ -804,28 +887,21 @@ impl Reader {
                 _ => count(total, "row"),
             }
         };
-        let mut parts = vec![
-            rows,
-            count(doc.names.len(), "column"),
-            format!("delimiter {}", file::delim_name(&doc.delim)),
-            format!("records {}", doc.eol),
-            enc_name(doc.encoding).to_string(),
-            format!("header {}: {}", if doc.header { "on" } else { "off" }, doc.reason),
-        ];
-        if done {
-            parts.push(format!("indexed in {} ms", doc.index.ms.load(Ordering::Relaxed)));
-            let bad = doc.index.bad.load(Ordering::Relaxed);
-            if bad > 0 {
-                parts.push(format!("{} could not be read: try another encoding", count(bad, "character")));
-            }
+        let mut parts = vec![rows];
+        if !g.sel.is_empty() {
+            parts.push(format!("{} selected", count(sel_rows(&g.sel), "row")));
+        }
+        if let Some((cols, Some(groups))) = &self.dups {
+            let names: Vec<&str> = cols.iter().map(|&c| doc.names.get(c).map_or("", String::as_str)).collect();
+            parts.push(format!("duplicates by {}: {}", names.join(", "), if *groups == 0 { "none".into() } else { count(*groups, "group") }));
+        }
+        parts.extend([count(doc.names.len(), "column"), enc_name(doc.encoding).to_string()]);
+        let bad = doc.index.bad.load(Ordering::Relaxed);
+        if done && bad > 0 {
+            parts.push(format!("{} could not be read: try another encoding", count(bad, "character")));
         }
         if self.job.is_some() {
             parts.push("scanning…".into());
-        } else if let Some(ms) = self.scan_ms {
-            parts.push(format!("scan {ms:.0} ms"));
-        }
-        if let Some(ms) = self.first {
-            parts.push(format!("first rows in {ms:.0} ms"));
         }
         if self.modified() {
             parts.push("modified".into());
@@ -919,10 +995,10 @@ impl Reader {
         if let (Some(rows), None) = (std::env::var("DSV_COPY").ok().and_then(|r| r.parse::<usize>().ok()), self.bench_copy) {
             if let Some(g) = &mut self.grid {
                 let cols = g.shown().len();
-                g.sel = Some(Sel { ar: 0, ac: 0, fr: rows.min(g.len()).saturating_sub(1), fc: cols.saturating_sub(1) });
+                g.sel = vec![Sel { ar: 0, ac: 0, fr: rows.min(g.len()).saturating_sub(1), fc: cols.saturating_sub(1) }];
             }
             let t = Instant::now();
-            let bytes = self.copy_text(false).map_or(0, |c| c.0.len());
+            let bytes = self.copy_text(CopyAs::Text(false)).map_or(0, |c| c.0.len());
             self.bench_copy = Some((t.elapsed().as_secs_f64() * 1e3, bytes));
         }
         if let (Ok(rows), false) = (std::env::var("DSV_PROFILE"), self.bench_profiled) {
@@ -1053,6 +1129,9 @@ impl Render for Reader {
             if std::mem::take(&mut self.ask_save_first) {
                 self.ask_save(window, cx);
             }
+            if std::env::var("DSV_OPEN").as_deref() == Ok("palette") {
+                self.open_palette(window, cx);
+            }
             if let Some(p) = self.pick.take() {
                 self.arrive(p, window, cx);
             }
@@ -1118,6 +1197,7 @@ impl Render for Reader {
             .on_action(cx.listener(|r, _: &FocusSearch, window, cx| r.search.update(cx, |s, cx| s.focus(window, cx))))
             .on_action(cx.listener(|r, _: &FocusGoto, window, cx| r.goto.update(cx, |s, cx| s.focus(window, cx))))
             .on_action(cx.listener(|r, _: &ExportFile, window, cx| r.start_export(window, cx)))
+            .on_action(cx.listener(|r, _: &OpenPalette, window, cx| r.open_palette(window, cx)))
             .on_drop(cx.listener(|r, paths: &ExternalPaths, window, cx| {
                 for p in paths.paths().to_vec() {
                     r.arrive(p, window, cx);
@@ -1259,6 +1339,7 @@ fn main() {
             KeyBinding::new("cmd-f", FocusSearch, Some("Reader")),
             KeyBinding::new("cmd-g", FocusGoto, Some("Reader")),
             KeyBinding::new("cmd-s", ExportFile, Some("Reader")),
+            KeyBinding::new("cmd-k", OpenPalette, Some("Reader")),
             KeyBinding::new("up", MoveUp, Some("Grid")),
             KeyBinding::new("down", MoveDown, Some("Grid")),
             KeyBinding::new("left", MoveLeft, Some("Grid")),

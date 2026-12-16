@@ -543,6 +543,10 @@ impl Reader {
         if p == Pane::Profile && self.profile {
             self.prof.dirty = true;
         }
+        if p == Pane::Viewer {
+            self.settings.viewer = self.viewer;
+            self.settings.save();
+        }
         cx.notify();
     }
 
@@ -670,7 +674,7 @@ impl Reader {
         let pane = v_flex().size_full().child(head);
         let empty = |s: &str| div().p(px(16.)).text_size(px(12.5)).text_color(t.muted).child(s.to_string());
         let Some(g) = &self.grid else { return pane };
-        let Some(s) = g.sel else { return pane.child(empty("Click a cell to see it here.")) };
+        let Some(s) = g.active() else { return pane.child(empty("Click a cell to see it here.")) };
         let shown = g.shown();
         let n = g.len();
         if s.ar >= n || shown.is_empty() {
@@ -728,7 +732,7 @@ impl Reader {
                 let go = |id: &'static str, name: IconName, tip: &'static str, to: usize, off: bool| {
                     icon_btn(id, name, tip, t).w(px(30.)).h(px(28.)).disabled(off).when(off, |b| b.opacity(0.4)).on_click(cx.listener(move |r, _: &ClickEvent, _, cx| {
                         if let Some(g) = &mut r.grid {
-                            g.sel = Some(crate::dsv::Sel::at(to, s.ac));
+                            g.sel = vec![crate::dsv::Sel::at(to, s.ac)];
                             g.reveal();
                         }
                         cx.notify();
@@ -806,7 +810,7 @@ impl Reader {
                             MouseButton::Left,
                             cx.listener(move |r, _: &MouseDownEvent, window, cx| {
                                 if let Some(g) = &mut r.grid {
-                                    g.sel = Some(crate::dsv::Sel::at(s.ar, k));
+                                    g.sel = vec![crate::dsv::Sel::at(s.ar, k)];
                                     g.reveal();
                                 }
                                 r.grid_focus.focus(window, cx);

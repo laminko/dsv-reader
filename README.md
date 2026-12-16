@@ -18,6 +18,7 @@ The screenshot shows a synthetic file from `examples/gen.rs`. The names, cities,
 
 - **Large files:** The app maps the file into memory and parses only the rows on screen.
 - **Detection:** The app finds the delimiter, the header row, the encoding, and the type of each column.
+- **JSON and JSON Lines:** A `.json` file with an array of objects, or a `.jsonl` or `.ndjson` file, opens as a table: one column for each key.
 - **Search and filters:** Search all columns or only some. Filters use the column type and join with "and" or "or".
 - **Sort:** Sort on one or more columns. Text sorts digit runs in number order.
 - **Select and copy:** Select cells, rows, or columns, as in a spreadsheet. Copy gives tab-separated text.
@@ -85,12 +86,13 @@ You need macOS and Rust 1.95 or later. Xcode is not necessary, because the app c
    ```
 
    The script makes `target/release/DSV Reader.app`, with its icon and an ad-hoc signature. It does not install the app.
+   It builds with the `dist` profile (link-time optimization): about 3 minutes, and a binary of 17.7 MB in place of 28.7 MB.
 
 5. Drag `target/release/DSV Reader.app` to the Applications folder.
 
 ### Open With and the default app
 
-If the app is in the Applications folder, Finder shows it in **Open With** for `.csv`, `.tsv`, `.tab`, `.psv`, `.dsv`, and `.ssv` files.
+If the app is in the Applications folder, Finder shows it in **Open With** for `.csv`, `.tsv`, `.tab`, `.psv`, `.dsv`, `.ssv`, `.json`, `.jsonl`, and `.ndjson` files.
 The app does not take the default from Numbers or Excel.
 If no other app on the Mac claims a file type, macOS makes DSV Reader the default app for that type.
 
@@ -122,12 +124,13 @@ If a file is already open, the app asks where to open the new file: **Current wi
 ### Change how the app reads the file
 
 The second button in the toolbar shows how the app reads the file, for example `Comma · Header · " quoted · UTF-8`.
+For a JSON Lines file, it shows `JSON Lines`. For a `.json` file, it shows `JSON`. Each key is a column, in the order that it first occurs in the file. A string shows its text. A number, `true`, and `false` show as in the file. `null` is an empty cell. A nested object or array shows its JSON text. A line that is not one JSON object shows in the first column. In a `.json` file, each item of the top-level array is a row. A `.json` file that does not start with `[` reads as JSON Lines. Save cannot overwrite a JSON or JSON Lines file: it writes a new CSV file.
 Click this button to change these settings:
 
 | Setting | Choices |
 |---|---|
 | Delimiter | Detected from `,`, tab, `;`, `\|`, and the file extension. You can select one, or type any single character. |
-| Header row | Auto, On, or Off. For Auto, the status bar shows the reason. |
+| Header row | Auto, On, or Off. |
 | Text qualifier | `"`, `'`, or none. |
 | Encoding | Auto, or one of 12 encodings. Auto reads a UTF-16 byte order mark. Without one, it reads UTF-8. |
 
@@ -179,7 +182,8 @@ If filters hide the row that you go to, the app goes to the nearest row above it
 ### Columns
 
 - To show or hide columns, click the **Columns** button.
-- To resize a column, drag the edge of its name.
+- To hide all columns, click **Columns** > **Hide all**. Then select the columns that you want. If a column is hidden, the button is **Show all**.
+- A line shows the right edge of each column. To resize a column, drag the line next to its name.
 - To fit a column, double-click the edge of its name. The width fits the longest value on screen and the name.
 - To move a column, drag its name. A line shows where the column goes.
 - To put back the file order, click **Columns** > **Reset order**.
@@ -188,8 +192,11 @@ If filters hide the row that you go to, the app goes to the nearest row above it
 
 - Click a cell to make it the active cell. Use Shift+arrow keys to extend the selection.
 - Click a row number to select the row. Click a column name to select the column.
+- To add cells, rows, or columns that are not next to each other, ⌘+click them. To remove one of them again, ⌘+click it again.
 - Press ⌘C to copy the selection as tab-separated text.
+- To copy rows or columns that are not next to each other, select only rows or only columns. If the selected parts have neither the same rows nor the same columns, the app does not copy, and the status bar tells you why.
 - To copy with the column names, click the **Copy** button > **Copy with column names**.
+- To copy as SQL, click the **Copy** button > **Copy as SQL INSERT**, or **Copy as SQL CREATE TABLE + INSERT**. The table name is the file name. Each column gets the type that the app detected: numbers, booleans, dates (as `2024-01-31`), dates with times, and times. An empty cell is `NULL`. A cell that does not read as its column's type is copied as text.
 
 Copy takes up to 1,000,000 rows.
 
@@ -205,6 +212,16 @@ To copy part of a field, drag over the text, then press ⌘C. A long field scrol
 
 To move the viewer, click **Move below** or **Move right**. To resize it, drag its edge.
 The app keeps the side and the size.
+The viewer is closed at the first start. After that, it opens as you left it.
+
+### Find duplicates
+
+1. Right-click a column name, then click **Find duplicates**. The grid shows only the rows whose value in that column repeats.
+2. To use more columns as the key, select them first: click a column name, then ⌘+click the other names. Then right-click one of the selected names.
+3. Rows with the same key stay together. The biggest group comes first. The status bar shows the key and the number of groups, for example "duplicates by first, last: 2 groups".
+4. To see all rows again, right-click a column name, then click **Show all rows**.
+
+The app compares the values as text, after it removes the spaces at the start and the end. Case is significant: `ABC` and `abc` are different. A row with all key cells empty is not a duplicate. The search and the filters apply first.
 
 ### Profile
 
@@ -264,7 +281,7 @@ This example stops a CI job when the column `id` has a value two times. Here, `d
 dsv-reader profile orders.csv --columns id | jq -e '.columns[0].unique == .columns[0].count'
 ```
 
-For the 1.1 GB test file (20 columns), the profile of all columns took 9.9–12.6 s with Exact (6 runs) and 6.6–7.1 s with `--approx` (3 runs).
+For the 1.1 GB test file (20 columns), the profile of all columns took 6.3–7.4 s with Exact (6 runs, peak 192 MB) and 6.8–7.4 s with `--approx` (3 runs).
 
 ### Save and Export
 
@@ -297,12 +314,20 @@ For Thai, Myanmar, Chinese, and Korean text, the app uses system fonts.
 If the window is narrow, the toolbar moves its controls on the right into a **⋯** menu.
 The minimum window size is 640 × 400.
 
-The status bar shows the rows, the index progress, the columns, the delimiter, the record delimiter, the encoding, and times.
+The status bar shows the rows, the index progress, the selected rows, the columns, and the encoding.
+
+### Command palette
+
+Press ⌘K to open the command palette. It lists the actions of the toolbar, the menus, and the keys.
+Type a part of a name to find an action, for example `sql`, `theme`, or `zebra`. Then press Return, or click the action.
+The palette shows the key of an action that has one. A check shows the panes and the settings that are on.
+Press Esc to clear the text. Press Esc again to close the palette.
 
 ### Keyboard shortcuts
 
 | Key | Action |
 |---|---|
+| ⌘K | Open the command palette |
 | ⌘O | Open a file |
 | ⌘F | Put the cursor in Search |
 | ⌘G | Put the cursor in Go to row |
@@ -374,15 +399,17 @@ The app is fast for these reasons:
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                     # 106 tests: 95 in the library, 11 in the app
+cargo test                     # 111 tests: 100 in the library, 11 in the app
 ```
+
+On Linux, only the library builds: `cargo test --lib` runs its 100 tests.
 
 CI runs these checks on macOS for each push. Then it runs `cargo check` with Rust 1.95.
 `rustfmt.toml` allows lines of up to 200 characters.
 
 | File | Content |
 |---|---|
-| `src/lib.rs` | The parser, the index, detection, search, filters, sort, copy, the profile, and its JSON. No GUI. |
+| `src/lib.rs` | The parser, the index, detection, search, filters, sort, copy, the profile, and its JSON. No GUI: it builds on Linux too. |
 | `src/main.rs` | The window, and `dsv-reader profile` on the command line |
 | `src/grid.rs` | The grid, painted by the app. The gpui-kit table drew a page scroll in 21.7–21.9 ms (p95). |
 | `src/toolbar.rs` | The toolbar, its popovers, and its dialogs |
@@ -426,8 +453,8 @@ These variables work without `DSV_BENCH`:
 |---|---|
 | `DSV_THEME=light\|dark` | Start in that theme. The app does not save it. |
 | `DSV_SIZE=WxH` | Start at that window size. |
-| `DSV_VIEWER=0` | Start with the Record viewer closed. |
-| `DSV_OPEN=parse\|scope\|columns\|font\|save` | Open that popover or the Save dialog, for a screenshot. |
+| `DSV_VIEWER=0\|1` | Start with the Record viewer closed or open. The app does not save it. |
+| `DSV_OPEN=parse\|scope\|columns\|font\|save\|palette` | Open that popover, the Save dialog, or the command palette, for a screenshot. |
 | `DSV_PICK=path`, `DSV_OPEN_IN=current\|new` | After the first rows, send a file as Open does, and answer the "Open in" question. |
 | `DSV_MODIFY=1` | Hide the last column. Then a quit asks first. |
 

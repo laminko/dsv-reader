@@ -317,7 +317,8 @@ pub struct Grid {
     pub widths: Vec<f32>,
     pub hidden: Vec<bool>,
     pub fmts: Vec<ColFmt>,
-    pub sel: Option<Sel>,
+    /// The selected ranges, in the order made. The last one is active.
+    pub sel: Vec<Sel>,
     /// The data row that Go to row marked.
     pub mark: Option<usize>,
     pub top: Rc<Cell<f64>>,
@@ -346,7 +347,7 @@ struct Frame {
     /// The shown columns, in order, as column numbers.
     shown: Vec<usize>,
     mark: Option<usize>,
-    sel: Option<Sel>,
+    sel: Vec<Sel>,
     sort: Vec<SortKey>,
     shows: Vec<Show>,
     /// A column name being dragged: the gap it would drop in.
@@ -375,7 +376,7 @@ impl Grid {
             widths: Vec::new(),
             hidden: Vec::new(),
             fmts: Vec::new(),
-            sel: None,
+            sel: Vec::new(),
             mark: None,
             top: Rc::default(),
             left: Rc::default(),
@@ -405,6 +406,22 @@ impl Grid {
     /// A new grid font: the glyph cache starts again.
     pub fn set_font(&mut self, font: Font, size: f32) {
         (self.font, self.size, self.glyphs, self.num_glyphs) = (font, size, Rc::default(), Rc::default());
+    }
+
+    /// The active range: the last one made.
+    pub fn active(&self) -> Option<Sel> {
+        self.sel.last().copied()
+    }
+
+    /// The key columns of Find duplicates from column `c`'s menu: the selected columns, in shown
+    /// order, when `c` is one of them; else `c` alone.
+    pub fn key_cols(&self, c: usize) -> Vec<usize> {
+        let picked = |k: usize| self.sel.iter().any(|s| (s.ac.min(s.fc)..=s.ac.max(s.fc)).contains(&k));
+        let shown = self.shown();
+        match shown.iter().position(|&x| x == c) {
+            Some(k) if picked(k) => shown.iter().enumerate().filter(|&(k, _)| picked(k)).map(|(_, &x)| x).collect(),
+            _ => vec![c],
+        }
     }
 
     /// The shown columns, in order.
@@ -438,7 +455,7 @@ impl Grid {
             view: self.view.clone(),
             shown: self.shown(),
             mark: self.mark,
-            sel: self.sel,
+            sel: self.sel.clone(),
             sort: sort.to_vec(),
             shows: self.fmts.iter().map(|f| f.show.clone()).collect(),
             drop,
@@ -469,22 +486,18 @@ impl Grid {
     /// A left press. Selects, starts a drag, or asks for a sort or a fit.
     pub fn press(&mut self, e: &MouseDownEvent) -> Option<Act> {
         let l = self.layout.borrow().clone();
-        let shift = e.modifiers.shift;
+        let (shift, cmd) = (e.modifiers.shift, e.modifiers.platform);
         let last = l.xs.len().saturating_sub(2);
         match l.hit(e.position) {
             Hit::Cell(r, k) => {
-                self.sel = Some(match (shift, self.sel) {
-                    (true, Some(s)) => Sel { fr: r, fc: k, ..s },
-                    _ => Sel::at(r, k),
-                });
-                self.drag = Some(Drag::Select { rows: false });
+                if self.pick(Sel::at(r, k), |s| Sel { fr: r, fc: k, ..s }, shift, cmd) {
+                    self.drag = Some(Drag::Select { rows: false });
+                }
             }
             Hit::Row(r) => {
-                self.sel = Some(match (shift, self.sel) {
-                    (true, Some(s)) => Sel { fr: r, fc: last, ac: 0, ..s },
-                    _ => Sel { ar: r, ac: 0, fr: r, fc: last },
-                });
-                self.drag = Some(Drag::Select { rows: true });
+                if self.pick(Sel { ar: r, ac: 0, fr: r, fc: last }, |s| Sel { fr: r, fc: last, ac: 0, ..s }, shift, cmd) {
+                    self.drag = Some(Drag::Select { rows: true });
+                }
             }
             Hit::Head(k) => self.drag = Some(Drag::Move { from: k, x: f32::from(e.position.x), moving: false, gap: None }),
             Hit::Sort(k) => return Some(Act::Sort(self.shown()[k], shift)),
@@ -525,6 +538,23 @@ impl Grid {
         None
     }
 
+    /// A click that selects: with Shift, `extend` changes the active range; with ⌘, `new` joins
+    /// the ranges, or leaves them when it is one of them; else `new` is the only range. True when
+    /// `new` or the extended range is active, so a drag can extend it.
+    fn pick(&mut self, new: Sel, extend: impl Fn(Sel) -> Sel, shift: bool, cmd: bool) -> bool {
+        if let (true, Some(s)) = (shift, self.sel.last_mut()) {
+            *s = extend(*s);
+        } else if !cmd {
+            self.sel = vec![new];
+        } else if let Some(i) = self.sel.iter().position(|s| s.bounds() == new.bounds()) {
+            self.sel.remove(i);
+            return false;
+        } else {
+            self.sel.push(new);
+        }
+        true
+    }
+
     /// The mouse moved. True when the grid must paint again.
     pub fn moved(&mut self, e: &MouseMoveEvent) -> bool {
         let l = self.layout.borrow().clone();
@@ -559,11 +589,11 @@ impl Grid {
 
     /// A selection drag: the far corner goes to the cell nearest `p` in the cells on screen.
     fn extend_to(&mut self, l: &Layout, p: Point<Pixels>, rows: bool) {
-        let Some(s) = self.sel else { return };
+        let Some(s) = self.sel.last_mut() else { return };
         let (x, y) = (f32::from(p.x), f32::from(p.y));
         let r = l.row_at(y.clamp(l.body_top, l.bottom - 1.0)).unwrap_or(s.fr);
         let k = if rows { s.fc } else { l.col_at(x.clamp(l.cells_left, l.right - 1.0)).unwrap_or(s.fc) };
-        self.sel = Some(Sel { fr: r, fc: k, ..s });
+        *s = Sel { fr: r, fc: k, ..*s };
     }
 
     /// Each frame of a selection drag with the mouse past the cells: scroll toward it, and the
@@ -583,7 +613,7 @@ impl Grid {
     }
 
     /// The left button came up: a column drop, or a click on a name that selects the column.
-    pub fn release(&mut self, shift: bool) {
+    pub fn release(&mut self, shift: bool, cmd: bool) {
         self.drag_at = None;
         if let Some(Drag::Move { from, moving, gap, .. }) = self.drag.take() {
             let shown = self.shown();
@@ -592,14 +622,11 @@ impl Grid {
                     let pos = |c: usize| self.order.iter().position(|&x| x == c).unwrap_or(0);
                     let to = if g < shown.len() { pos(shown[g]) } else { self.order.len() };
                     self.order = arrange(&self.order, pos(shown[from]), to);
-                    self.sel = None;
+                    self.sel.clear();
                 }
             } else if self.len() > 0 {
                 let n = self.len();
-                self.sel = Some(match (shift, self.sel) {
-                    (true, Some(s)) => Sel { ar: 0, fr: n - 1, fc: from, ..s },
-                    _ => Sel { ar: 0, ac: from, fr: n - 1, fc: from },
-                });
+                self.pick(Sel { ar: 0, ac: from, fr: n - 1, fc: from }, |s| Sel { ar: 0, fr: n - 1, fc: from, ..s }, shift, cmd);
             }
         }
     }
@@ -610,7 +637,12 @@ impl Grid {
         if n == 0 || cols == 0 {
             return;
         }
-        self.sel = Some(self.sel.unwrap_or_default().step(dr, dc, extend, n, cols));
+        let s = self.active().unwrap_or_default().step(dr, dc, extend, n, cols);
+        if let (true, Some(last)) = (extend, self.sel.last_mut()) {
+            *last = s;
+        } else {
+            self.sel = vec![s];
+        }
         self.reveal();
     }
 
@@ -621,13 +653,13 @@ impl Grid {
     pub fn select_all(&mut self) {
         let (n, cols) = (self.len(), self.shown().len());
         if n > 0 && cols > 0 {
-            self.sel = Some(Sel { ar: 0, ac: 0, fr: n - 1, fc: cols - 1 });
+            self.sel = vec![Sel { ar: 0, ac: 0, fr: n - 1, fc: cols - 1 }];
         }
     }
 
     /// Scrolls so that the far corner of the selection shows.
     pub fn reveal(&mut self) {
-        let (Some(s), l) = (self.sel, self.layout.borrow().clone()) else { return };
+        let (Some(s), l) = (self.active(), self.layout.borrow().clone()) else { return };
         let (r, vis) = (s.fr as f64, l.vis.max(1.0));
         let top = self.top.get();
         if r < top {
@@ -784,10 +816,11 @@ impl Frame {
             len => (layout.col_at(cells_left).unwrap_or(0), layout.col_at(right - 1.0).unwrap_or(len - 1)),
         };
         let x_of = |k: usize| layout.x_of(k);
-        let bounds = self.sel.map(|s| s.bounds());
-        let in_cols = |k: usize| bounds.is_some_and(|(_, l, _, r)| (l..=r).contains(&k));
-        // Whole rows: every shown column. Whole columns: every row (below, with the header).
-        let whole_rows = bounds.is_some_and(|(_, l, _, r)| l == 0 && r + 1 == shown.len());
+        let bounds: Vec<_> = self.sel.iter().map(Sel::bounds).collect();
+        // A row or column in a range: Some(whole), where whole says a range takes all of it:
+        // every shown column for a row, every row for a column.
+        let in_rows = |r: usize| bounds.iter().filter(|b| (b.0..=b.2).contains(&r)).fold(None, |a, b| Some(a == Some(true) || (b.1 == 0 && b.3 + 1 == shown.len())));
+        let in_cols = |k: usize| bounds.iter().filter(|b| (b.1..=b.3).contains(&k)).fold(None, |a, b| Some(a == Some(true) || (b.0 == 0 && b.2 + 1 == n)));
 
         window.paint_quad(fill(b, t.bg));
         // The row numbers sit on the header color, as the column names do.
@@ -805,7 +838,7 @@ impl Frame {
                 break;
             }
             let d = self.view.as_ref().map_or(r, |v| v[r] as usize);
-            let in_rows = bounds.is_some_and(|(t, _, b, _)| (t..=b).contains(&r));
+            let in_rows = in_rows(r);
             window.with_content_mask(Some(ContentMask { bounds: rect(x0, body_top, right, bottom) }), |window| {
                 // By place in the view, so a sort or a filter keeps them even.
                 if r % 2 == 1 && t.zebra != t.bg {
@@ -814,14 +847,15 @@ impl Frame {
                 if self.mark == Some(d) {
                     window.paint_quad(fill(rect(x0, y, right, y + rh), t.mark));
                 }
-                if in_rows {
+                if let Some(whole) = in_rows {
                     // A row number in the selection; a second layer when its whole row is selected.
                     window.paint_quad(fill(rect(x0, y, cells_left, y + rh), t.sel));
-                    if whole_rows {
+                    if whole {
                         window.paint_quad(fill(rect(x0, y, cells_left, y + rh), t.sel));
                     }
-                    if let Some((_, l, _, r)) = bounds {
-                        let (a, z) = (x_of(l.max(first_k)).max(cells_left), x_of((r + 1).min(last_k + 1)));
+                    // Each range on this row: where two overlap, the fill shows darker.
+                    for &(_, l, _, rr) in bounds.iter().filter(|b| (b.0..=b.2).contains(&r)) {
+                        let (a, z) = (x_of(l.max(first_k)).max(cells_left), x_of((rr + 1).min(last_k + 1)));
                         window.paint_quad(fill(rect(a, y, z, y + rh), t.sel));
                     }
                 }
@@ -848,21 +882,27 @@ impl Frame {
             });
             window.with_content_mask(Some(ContentMask { bounds: nums }), |window| {
                 // Dark in the selection, as the column names are.
-                let (num, color) = (sep(d + 1), if in_rows { t.ink } else { t.muted });
+                let (num, color) = (sep(d + 1), if in_rows.is_some() { t.ink } else { t.muted });
                 if !self.quick(window, &num, (&num_font, head, &self.num_glyphs), color, (x0 + PAD, cells_left - PAD, y), true, num_base) {
                     self.text(window, cx, &num, (&num_font, head, color), (x0 + PAD, cells_left - PAD, y, rh), true);
                 }
             });
             ys.push(y + rh);
         }
-        // A line under each row, after all the row fills.
+        // A line under each row and right of each column, after all the row fills. The column
+        // lines end at the last row: they show each edge; a drag on its header part resizes.
         window.with_content_mask(Some(ContentMask { bounds: rect(x0, body_top, right, bottom) }), |window| {
+            let end = ys.last().copied().unwrap_or(body_top);
+            for k in first_k..=last_k {
+                let x = x_of(k + 1);
+                window.paint_quad(fill(rect(x - 1.0, body_top, x, end), t.line_soft));
+            }
             for y in ys {
                 window.paint_quad(fill(rect(x0, y - 1.0, right, y), t.line_soft));
             }
         });
         // The active cell: a 2 px accent frame.
-        if let Some(s) = self.sel {
+        if let Some(s) = self.sel.last() {
             let (r, k) = (s.ar as f64 - top, s.ac);
             if k < shown.len() && r > -1.0 && r < vis + 1.0 {
                 let y = body_top + (r * rh as f64) as f32;
@@ -878,20 +918,21 @@ impl Frame {
             self.drew.set(Some(Instant::now()));
         }
 
-        // The header: names and sort marks on the bar color, a line below. No column lines, as in the design.
+        // The header: names and sort marks on the bar color, a line below and right of each column.
         window.paint_quad(fill(rect(x0, y0, x0 + w, body_top), t.head));
         let head_font = Font { weight: FontWeight::SEMIBOLD, ..font("IBM Plex Sans") };
-        let all_rows = bounds.is_some_and(|(t, _, b, _)| t == 0 && b + 1 == n);
         window.with_content_mask(Some(ContentMask { bounds: rect(cells_left, y0, right, body_top) }), |window| {
             for (k, &c) in shown.iter().enumerate().take(last_k + 1).skip(first_k) {
                 let (l, r) = (x_of(k), x_of(k + 1));
                 // The names of the selected columns, as a spreadsheet marks them; a second layer for whole columns.
-                if in_cols(k) {
+                let picked = in_cols(k);
+                if let Some(whole) = picked {
                     window.paint_quad(fill(rect(l, y0, r, body_top), t.sel));
-                    if all_rows {
+                    if whole {
                         window.paint_quad(fill(rect(l, y0, r, body_top), t.sel));
                     }
                 }
+                window.paint_quad(fill(rect(r - 1.0, y0, r, body_top), t.line));
                 let (mark, color) = match self.sort.iter().position(|s| s.col == c) {
                     Some(p) => {
                         let arrow = if self.sort[p].dir == Dir::Asc { "▲" } else { "▼" };
@@ -900,7 +941,7 @@ impl Frame {
                     None => ("↕".to_string(), t.line_strong),
                 };
                 let mark_w = head * if self.sort.len() > 1 { 1.8 } else { 1.0 };
-                self.text(window, cx, &doc.names[c], (&head_font, head, if in_cols(k) { t.ink } else { t.muted }), (l + PAD, r - PAD - mark_w - 4.0, y0, hh), false);
+                self.text(window, cx, &doc.names[c], (&head_font, head, if picked.is_some() { t.ink } else { t.muted }), (l + PAD, r - PAD - mark_w - 4.0, y0, hh), false);
                 self.text(window, cx, &mark, (&head_font, head * 0.85, color), (r - PAD - mark_w, r - PAD, y0, hh), true);
             }
         });

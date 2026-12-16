@@ -4,10 +4,10 @@
 //! Decimal and Date order stay in the column menu (step 3). A narrow window moves the controls
 //! from the right end into a ⋯ menu (`overflowed`).
 
-use crate::Reader;
 use crate::dsv::{DELIMITERS, ENCODINGS, Opts};
 use crate::file::{Theme, delim_name, enc_name, font_name, quote_name};
 use crate::grid::{Tokens, count};
+use crate::{CopyAs, Reader};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 /// Toolbar controls that move into the ⋯ menu as the window narrows.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Tool {
+pub enum Tool {
     Filter,
     Columns,
     Viewer,
@@ -265,7 +265,7 @@ impl Reader {
     /// the search box's least width drops from 300 to 220 px and its ⌘F hint goes. The box's icon,
     /// hint, and scope take 186 px: 300 leaves its text about 110. Widths are the controls' own
     /// paddings and icons, and their labels as the text system shapes them.
-    fn overflowed(&self, window: &Window) -> (Vec<Tool>, bool, f32) {
+    pub(crate) fn overflowed(&self, window: &Window) -> (Vec<Tool>, bool, f32) {
         let ts = window.text_system();
         let text = |s: &str, weight: FontWeight| {
             let run = TextRun { len: s.len(), font: Font { weight, ..font("IBM Plex Sans") }, color: black(), background_color: None, underline: None, strikethrough: None };
@@ -345,11 +345,12 @@ impl Reader {
                         let (v, cols) = (view.clone(), cols.clone());
                         menu.submenu("Columns", window, cx, move |mut m, _, _| {
                             let (a, b) = (v.clone(), v.clone());
+                            let all = cols.iter().all(|&(_, _, on)| on);
                             m = m
-                                .item(PopupMenuItem::new("Show all").on_click(move |_, _, cx| {
+                                .item(PopupMenuItem::new(if all { "Hide all" } else { "Show all" }).on_click(move |_, _, cx| {
                                     a.update(cx, |r, cx| {
                                         if let Some(g) = &mut r.grid {
-                                            (g.hidden, g.sel) = (vec![false; g.hidden.len()], None);
+                                            (g.hidden, g.sel) = (vec![!g.hidden.contains(&true); g.hidden.len()], Vec::new());
                                         }
                                         cx.notify();
                                     })
@@ -358,7 +359,7 @@ impl Reader {
                                     b.update(cx, |r, cx| {
                                         if let Some(g) = &mut r.grid {
                                             g.reset_order();
-                                            g.sel = None;
+                                            g.sel.clear();
                                         }
                                         cx.notify();
                                     })
@@ -369,7 +370,7 @@ impl Reader {
                                 m = m.item(PopupMenuItem::new(name).checked(on).on_click(move |_, _, cx| {
                                     v.update(cx, |r, cx| {
                                         if let Some(g) = &mut r.grid {
-                                            (g.hidden[c], g.sel) = (on, None);
+                                            (g.hidden[c], g.sel) = (on, Vec::new());
                                         }
                                         cx.notify();
                                     })
@@ -380,8 +381,10 @@ impl Reader {
                     }
                     Tool::Viewer => menu.item(PopupMenuItem::new("Record viewer").checked(viewer).disabled(!has).on_click(act(|r, _, cx| r.toggle_pane(crate::Pane::Viewer, cx)))),
                     Tool::Copy => menu
-                        .item(PopupMenuItem::new("Copy").disabled(!has).on_click(act(|r, _, cx| r.copy(false, cx))))
-                        .item(PopupMenuItem::new("Copy with column names").disabled(!has).on_click(act(|r, _, cx| r.copy(true, cx)))),
+                        .item(PopupMenuItem::new("Copy").disabled(!has).on_click(act(|r, _, cx| r.copy(CopyAs::Text(false), cx))))
+                        .item(PopupMenuItem::new("Copy with column names").disabled(!has).on_click(act(|r, _, cx| r.copy(CopyAs::Text(true), cx))))
+                        .item(PopupMenuItem::new("Copy as SQL INSERT").disabled(!has).on_click(act(|r, _, cx| r.copy(CopyAs::Sql(false), cx))))
+                        .item(PopupMenuItem::new("Copy as SQL CREATE TABLE + INSERT").disabled(!has).on_click(act(|r, _, cx| r.copy(CopyAs::Sql(true), cx)))),
                     Tool::Profile => menu.item(PopupMenuItem::new("Profile").checked(profile).disabled(!has).on_click(act(|r, _, cx| r.toggle_pane(crate::Pane::Profile, cx)))),
                     Tool::Font => {
                         let (v, fonts, font) = (view.clone(), fonts.clone(), font.clone());
@@ -421,6 +424,7 @@ impl Reader {
     fn pill_parts(&self) -> Vec<String> {
         match &self.grid {
             None => vec!["Parsing".into()],
+            Some(g) if g.doc.source.is_some() => vec![g.doc.source.unwrap_or_default().into()],
             Some(g) => {
                 let d = &g.doc;
                 let quote = match d.quote.as_str() {
@@ -588,12 +592,14 @@ impl Reader {
         let list = div().id("columns-list").max_h(px(400.)).overflow_y_scroll().children(cols.into_iter().map(|(c, name, on)| {
             Checkbox::new(("column", c)).label(name).checked(on).py(px(3.)).on_change(cx.listener(move |r, on: &bool, _, cx| {
                 if let Some(g) = &mut r.grid {
-                    (g.hidden[c], g.sel) = (!*on, None);
+                    (g.hidden[c], g.sel) = (!*on, Vec::new());
                 }
                 cx.notify();
             }))
         }));
         let open = self.pop == Some("columns");
+        // All shown: the button hides all. Any hidden: it shows all.
+        let all = self.grid.as_ref().is_some_and(|g| !g.hidden.contains(&true));
         panel(self.popover("columns", cx), t, 240.).anchor(Anchor::TopRight).offset(px(11.)).trigger(icon_btn("columns-btn", IconName::Columns3, "Columns", t).when(open, |b| b.bg(t.hover))).child(
             v_flex()
                 .gap(px(6.))
@@ -601,16 +607,16 @@ impl Reader {
                 .child(
                     h_flex()
                         .gap(px(4.))
-                        .child(btn("columns-all", t).h(px(26.)).px(px(8.)).child("Show all").on_click(cx.listener(|r, _: &ClickEvent, _, cx| {
+                        .child(btn("columns-all", t).h(px(26.)).px(px(8.)).child(if all { "Hide all" } else { "Show all" }).on_click(cx.listener(|r, _: &ClickEvent, _, cx| {
                             if let Some(g) = &mut r.grid {
-                                (g.hidden, g.sel) = (vec![false; g.hidden.len()], None);
+                                (g.hidden, g.sel) = (vec![!g.hidden.contains(&true); g.hidden.len()], Vec::new());
                             }
                             cx.notify();
                         })))
                         .child(btn("columns-reset", t).h(px(26.)).px(px(8.)).child("Reset order").on_click(cx.listener(|r, _: &ClickEvent, _, cx| {
                             if let Some(g) = &mut r.grid {
                                 g.reset_order();
-                                g.sel = None;
+                                g.sel.clear();
                             }
                             cx.notify();
                         }))),
@@ -619,13 +625,18 @@ impl Reader {
         )
     }
 
-    /// Copy: the selection as tab-separated text, with or without the column names.
+    /// Copy: the selection as tab-separated text, with or without the column names, or as SQL.
     fn copy_button(&mut self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
         icon_btn("copy", IconName::Copy, "Copy the selection (⌘C)", t).disabled(self.grid.is_none()).dropdown_menu(move |menu, _, _| {
-            let (a, b) = (view.clone(), view.clone());
-            menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| a.update(cx, |r, cx| r.copy(false, cx))))
-                .item(PopupMenuItem::new("Copy with column names").on_click(move |_, _, cx| b.update(cx, |r, cx| r.copy(true, cx))))
+            let item = |label: &'static str, how: CopyAs| {
+                let v = view.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| v.update(cx, |r, cx| r.copy(how, cx)))
+            };
+            menu.item(item("Copy", CopyAs::Text(false)))
+                .item(item("Copy with column names", CopyAs::Text(true)))
+                .item(item("Copy as SQL INSERT", CopyAs::Sql(false)))
+                .item(item("Copy as SQL CREATE TABLE + INSERT", CopyAs::Sql(true)))
         })
     }
 
@@ -675,6 +686,13 @@ impl Reader {
     pub fn ask_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(g) = &self.grid else { return };
         let own = g.doc.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        // A converted file (JSON Lines or JSON) cannot be overwritten: a new CSV file only.
+        let converted = g.doc.source.is_some();
+        if converted {
+            let csv = g.doc.path.with_extension("csv").file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            self.save_new.update(cx, |v, _| *v = 1);
+            self.save_name.update(cx, |s, cx| s.set_value(csv, window, cx));
+        }
         let (choice, name, view) = (self.save_new.clone(), self.save_name.clone(), cx.entity());
         window.open_dialog(cx, move |d, window, cx| {
             let t = if cx.theme().is_dark() { Tokens::dark() } else { Tokens::light() };
@@ -690,7 +708,7 @@ impl Reader {
                         .child(
                             RadioGroup::vertical("save-mode")
                                 .selected_index(Some(*choice.read(cx)))
-                                .child(Radio::new("overwrite").label(format!("Overwrite {own}")))
+                                .child(Radio::new("overwrite").label(format!("Overwrite {own}")).disabled(converted))
                                 .child(Radio::new("new").label("Write a new file in the same folder:"))
                                 .on_change(move |ix, _, cx| c2.update(cx, |v, cx| (*v, ()) = (*ix, cx.notify()))),
                         )

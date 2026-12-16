@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds target/release/DSV Reader.app: the release binary, Info.plist with the Cargo version,
+# Builds target/release/DSV Reader.app: the binary of the dist profile (Cargo.toml), Info.plist with the Cargo version,
 # AppIcon.icns made from icon.png, and an ad-hoc signature. It installs nothing; drag the app to Applications if you want it there.
 set -eu
 root=$(dirname "$0")
-cargo build --release --manifest-path "$root/Cargo.toml"
+cargo build --profile dist --manifest-path "$root/Cargo.toml"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
 app="$root/target/release/DSV Reader.app"
 rm -rf "$app"
@@ -18,7 +18,7 @@ done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
 rm -rf "$tmp"
 # -X: no extended attributes. The bare binary can carry a Finder icon (below), and codesign refuses that in a bundle.
-cp -X "$root/target/release/dsv-reader" "$app/Contents/MacOS/dsv-reader"
+cp -X "$root/target/dist/dsv-reader" "$app/Contents/MacOS/dsv-reader"
 sed "s/@VERSION@/$version/g" "$root/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
